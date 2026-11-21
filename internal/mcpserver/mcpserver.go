@@ -29,7 +29,13 @@ modules, crates, Helm charts, generic artifacts). These tools are read-only.
 Artifact types: oci, npm, helm, pypi, gomod, crates, generic. Names are
 normalized per ecosystem (docker.io images carry the library/ prefix, PyPI
 names are PEP 503-canonical). check_policy is a dry run: it evaluates the
-live policy without recording anything or touching upstreams.`
+live policy without recording anything or touching upstreams.
+The inventory is history and is never evicted, while the blob cache is
+garbage-collected under a size cap, so cached bytes can be far smaller than
+the inventory suggests — evicted content transparently refetches on its next
+pull; a small cache is not an error. artifacts_by_type counts every artifact
+name the farm has ever seen, including index-only entries no file was served
+for, so it can exceed the version rows list_artifacts returns.`
 
 // Handler returns the /mcp HTTP handler over the shared services.
 func Handler(s *core.Services) http.Handler {
@@ -171,7 +177,10 @@ func New(s *core.Services) *mcp.Server {
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "store_usage",
 		Description: "Cache and inventory totals: tracked blob bytes and count in the content store, " +
-			"and how many distinct artifacts the inventory knows per type.",
+			"and how many distinct artifact names the inventory has ever seen per type (including " +
+			"index-only entries, so counts can exceed list_artifacts rows). The cache is " +
+			"garbage-collected and the inventory is not, so blob totals can be far smaller than " +
+			"the inventory suggests.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, _ any) (*mcp.CallToolResult, usageOut, error) {
 		bytes, count, err := s.Meta.BlobUsage(ctx)
 		if err != nil {
