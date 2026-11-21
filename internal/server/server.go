@@ -1,0 +1,33 @@
+// Package server assembles thefarm's HTTP surface: protocol adapters, the
+// JSON API, the embedded UI, and health.
+package server
+
+import (
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/ambientself/thefarm/internal/core"
+	"github.com/ambientself/thefarm/internal/kubeid"
+	"github.com/ambientself/thefarm/internal/server/api"
+	"github.com/ambientself/thefarm/internal/ui"
+)
+
+// New builds the root handler.
+func New(s *core.Services, adapters []core.ProtocolAdapter, resolver kubeid.Resolver) http.Handler {
+	r := chi.NewRouter()
+	r.Use(requestID, accessLog(s.Log), clientIdentity(resolver))
+
+	for _, ad := range adapters {
+		r.Mount(ad.MountPath(), ad.Routes(s))
+	}
+	r.Mount("/api/v1", api.Routes(s))
+	r.Mount("/ui", ui.Handler())
+	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte("ok"))
+	})
+	r.Get("/", func(w http.ResponseWriter, req *http.Request) {
+		http.Redirect(w, req, "/ui/", http.StatusTemporaryRedirect)
+	})
+	return r
+}

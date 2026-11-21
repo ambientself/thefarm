@@ -1,0 +1,127 @@
+# thefarm
+
+**A pull-through cache and control plane for every dependency a cluster consumes.**
+
+Harbor gives you a registry, proxy-cache, and policy for container images. thefarm
+extends that idea to *everything* a cluster and its builds pull in — container
+images, Helm charts, npm/PyPI/Go/crates packages, GitHub release binaries — behind
+one transparent proxy, giving you:
+
+- **One cache** — faster pulls, insulation from upstream outages and rate limits.
+  Content lives in S3 (any S3-compatible endpoint), metadata in embedded SQLite.
+- **One inventory** — a live catalog of every artifact actually pulled: type,
+  name, version, digest, who pulled it. JSON API + web UI.
+- **One policy gate** — ordered allow/deny rules (artifact type, upstream, name
+  glob, version/semver constraint, client namespace) enforced at serve time,
+  with the rule id and reason surfaced in the client's own error output.
+
+Clients need no SDK: they speak their native protocols, pointed at the farm.
+
+```
+docker pull  farm:5050/docker.io/library/alpine:3.20     # OCI Distribution API
+helm pull    oci://farm:5050/ghcr.io/org/chart           # OCI charts work too
+npm install --registry=http://farm:5050/npm/registry.npmjs.org   # (M2)
+pip install --index-url http://farm:5050/pypi/pypi.org/simple    # (M3)
+GOPROXY=http://farm:5050/gomod go mod download                   # (M3)
+```
+
+## Status
+
+Milestone 1: the OCI pull-through slice is working end to end — manifests and
+blobs with upstream token auth (Docker Hub, ghcr.io, ...), tag TTL + conditional
+revalidation, digest-verified streaming into S3, Range/HEAD support, policy
+enforcement, inventory API, and the UI. See the roadmap at the bottom.
+
+## Quickstart (local)
+
+Requirements: Go 1.26+, Docker (for a local S3 emulator).
+
+```bash
+cp thefarm.example.yaml thefarm.yaml
+cp policy.example.yaml  policy.yaml
+make build
+```
+
+Start a local S3 backend — either the official **AWS Emulator** (in-memory,
+HTTPS, per-run credentials; ideal for tests):
+
+```bash
+make emulator            # terminal 1
+eval "$(make -s emulator-env)"   # terminal 2, then:
+./bin/thefarm serve --config thefarm.yaml --listen :5050
+```
+
+…or **Floci** (plain HTTP on :4566, no credential/TLS setup; easiest for dev):
+
+```bash
+make floci               # terminal 1
+# terminal 2: set s3.endpoint: http://127.0.0.1:4566 in thefarm.yaml, then
+./bin/thefarm serve --config thefarm.yaml --listen :5050
+```
+
+Pull something through it:
+
+```bash
+crane pull localhost:5050/docker.io/library/alpine:3.20 alpine.tar
+crane pull localhost:5050/ghcr.io/fluxcd/flux-cli:v2.3.0 flux.tar
+crane pull localhost:5050/docker.io/library/nginx:latest x.tar   # 403: policy rule block-floating-latest
+curl -s localhost:5050/api/v1/artifacts | jq                     # the inventory
+open http://localhost:5050/ui
+```
+
+> macOS note: Docker Desktop's daemon runs in a VM, so `docker pull
+> localhost:5050/...` can't reach a farm running on the host. Use `crane` (same
+> client library containerd uses), or add `host.docker.internal:5050` to Docker
+> Desktop's insecure registries and pull via that host. In-cluster, containerd
+> talks to the farm via registry mirror config (milestone 5).
+
+## Policy
+
+`policy.yaml` is an ordered list; first match wins, then `default` applies.
+Reload a running farm with SIGHUP — a bad file keeps the previous policy.
+
+```yaml
+version: 1
+default: allow
+rules:
+  - id: block-floating-latest
+    action: deny
+    reason: "Pin image tags"
+    match: { type: oci, version: latest }
+  - id: only-approved-registries
+    action: deny
+    match: { type: oci, upstream: { not: ["docker.io", "ghcr.io"] } }
+  - id: kill-bad-lodash
+    action: deny
+    match: { type: npm, name: lodash, version: "semver:<4.17.21" }
+```
+
+Values are exact strings, `**` globs, lists (OR), `{not: ...}`, or
+`semver:<constraint>` for versions.
+
+## API
+
+`/api/v1` is a stable, versioned JSON surface meant for automation and AI
+agents as well as humans — see [docs/api.md](docs/api.md).
+
+## Architecture (short version)
+
+A single Go binary. Every piece of content — blobs, manifests, (later)
+packuments and index files — lives in a content-addressed S3 store keyed by
+digest. One SQLite table (`pointer_cache`) maps mutable protocol keys (an image
+tag) to content digests with TTL + ETag revalidation, so every protocol adapter
+gets identical caching mechanics. Cold pulls stream upstream→client while
+hashing and multipart-uploading to S3 concurrently; a digest mismatch aborts
+the upload uncommitted. Policy is evaluated where names and versions are known
+(manifest-by-tag); blob-by-digest requests are gated by "referenced by a
+previously allowed version". Inventory is recorded asynchronously off the
+serve path.
+
+## Roadmap
+
+- **M2** npm + classic Helm repos (index rewriting, integrity verification)
+- **M3** PyPI (PEP 503/691/658) + Go module proxy (incl. sumdb passthrough)
+- **M4** crates.io sparse index + generic HTTP(S) artifacts (GitHub releases, apt)
+- **M5** in-cluster: Helm chart, TLS + containerd mirror config, client pod/namespace identity
+- **M6** cache GC, Prometheus metrics, upstream credentials, UI filters
+- Later: vulnerability scanning over the inventory, air-gap export/import, MCP server over the API

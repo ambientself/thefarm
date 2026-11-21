@@ -1,0 +1,183 @@
+// Package upstream provides the shared outbound HTTP layer: per-protocol
+// upstream resolution, retries, and (for OCI) the registry token-auth dance,
+// reusing go-containerregistry's battle-tested transport rather than
+// reimplementing challenge parsing.
+package upstream
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
+
+	"github.com/ambientself/thefarm/internal/core"
+)
+
+// Resolver implements core.UpstreamResolver. Host keys come straight from
+// request paths (e.g. /v2/docker.io/...); overrides map a host key to an
+// explicit base URL (used for private mirrors and for tests).
+type Resolver struct {
+	overrides map[string]string
+	log       *slog.Logger
+
+	mu  sync.Mutex
+	oci map[string]*ociUpstream
+}
+
+// NewResolver builds a resolver. overrides may be nil.
+func NewResolver(overrides map[string]string, log *slog.Logger) *Resolver {
+	return &Resolver{
+		overrides: overrides,
+		log:       log,
+		oci:       map[string]*ociUpstream{},
+	}
+}
+
+// Resolve returns the upstream for an artifact type and host key.
+func (r *Resolver) Resolve(artifactType, hostKey string) (core.Upstream, error) {
+	if strings.ContainsAny(hostKey, "/\\@ ") || hostKey == "" {
+		return nil, fmt.Errorf("invalid upstream host %q", hostKey)
+	}
+	switch artifactType {
+	case "oci":
+		return r.resolveOCI(hostKey)
+	default:
+		return nil, fmt.Errorf("artifact type %q not yet supported", artifactType)
+	}
+}
+
+func (r *Resolver) resolveOCI(hostKey string) (*ociUpstream, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if u, ok := r.oci[hostKey]; ok {
+		return u, nil
+	}
+	registryHost := hostKey
+	var opts []name.Option
+	if override, ok := r.overrides[hostKey]; ok {
+		u, err := url.Parse(override)
+		if err != nil {
+			return nil, fmt.Errorf("upstream override for %s: %w", hostKey, err)
+		}
+		registryHost = u.Host
+		if u.Scheme == "http" {
+			opts = append(opts, name.Insecure)
+		}
+	}
+	reg, err := name.NewRegistry(registryHost, opts...)
+	if err != nil {
+		return nil, fmt.Errorf("upstream registry %s: %w", hostKey, err)
+	}
+	u := &ociUpstream{
+		hostKey: hostKey,
+		reg:     reg,
+		base:    http.DefaultTransport,
+		log:     r.log,
+		rts:     map[string]http.RoundTripper{},
+	}
+	r.oci[hostKey] = u
+	return u, nil
+}
+
+// ociUpstream fetches from one OCI registry. Authenticated round-trippers are
+// cached per repository (token scope); go-containerregistry's transport
+// handles the 401 challenge, token fetch, and token refresh internally.
+type ociUpstream struct {
+	hostKey string
+	reg     name.Registry
+	base    http.RoundTripper
+	log     *slog.Logger
+
+	mu  sync.Mutex
+	rts map[string]http.RoundTripper
+}
+
+// Host returns the host key clients used (e.g. "docker.io").
+func (u *ociUpstream) Host() string { return u.hostKey }
+
+func (u *ociUpstream) roundTripper(ctx context.Context, repo string) (http.RoundTripper, error) {
+	if repo == "" {
+		return u.base, nil
+	}
+	u.mu.Lock()
+	if rt, ok := u.rts[repo]; ok {
+		u.mu.Unlock()
+		return rt, nil
+	}
+	u.mu.Unlock()
+
+	scope := "repository:" + repo + ":" + transport.PullScope
+	rt, err := transport.NewWithContext(ctx, u.reg, authn.Anonymous, u.base, []string{scope})
+	if err != nil {
+		return nil, fmt.Errorf("auth to %s for %s: %w", u.hostKey, repo, err)
+	}
+	u.mu.Lock()
+	u.rts[repo] = rt
+	u.mu.Unlock()
+	return rt, nil
+}
+
+// Fetch issues the request against the registry with retries on transient
+// failures. Redirects are followed; Go's http.Client already strips
+// Authorization on cross-host redirects (blob CDNs).
+func (u *ociUpstream) Fetch(ctx context.Context, path string, opts core.FetchOptions) (*core.FetchResult, error) {
+	rt, err := u.roundTripper(ctx, opts.Scope)
+	if err != nil {
+		return nil, err
+	}
+	method := opts.Method
+	if method == "" {
+		method = http.MethodGet
+	}
+	fullURL := u.reg.Scheme() + "://" + u.reg.RegistryStr() + path
+	client := &http.Client{Transport: rt, Timeout: 0}
+
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(time.Duration(attempt) * 300 * time.Millisecond):
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, method, fullURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		for k, vs := range opts.Header {
+			for _, v := range vs {
+				req.Header.Add(k, v)
+			}
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			lastErr = err
+			u.log.Warn("upstream fetch failed", "host", u.hostKey, "path", path, "attempt", attempt, "err", err)
+			continue
+		}
+		if retryableStatus(resp.StatusCode) && attempt < 2 {
+			resp.Body.Close()
+			lastErr = fmt.Errorf("upstream %s returned %d", u.hostKey, resp.StatusCode)
+			continue
+		}
+		return &core.FetchResult{Status: resp.StatusCode, Header: resp.Header, Body: resp.Body}, nil
+	}
+	return nil, fmt.Errorf("upstream %s%s: %w", u.hostKey, path, lastErr)
+}
+
+func retryableStatus(code int) bool {
+	switch code {
+	case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return true
+	}
+	return false
+}

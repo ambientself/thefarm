@@ -1,0 +1,138 @@
+package policy
+
+import (
+	"context"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/ambientself/thefarm/internal/core"
+)
+
+const testPolicy = `
+version: 1
+default: allow
+rules:
+  - id: block-floating-latest
+    action: deny
+    reason: "pin your tags"
+    match: { type: oci, version: latest }
+  - id: only-approved-registries
+    action: deny
+    match:
+      type: oci
+      upstream: { not: ["docker.io", "ghcr.io"] }
+  - id: internal-scope-only-from-ci
+    action: deny
+    match:
+      type: npm
+      name: "@acme/**"
+      client: { namespace: { not: "ci" } }
+  - id: kill-bad-lodash
+    action: deny
+    match:
+      type: npm
+      name: lodash
+      version: "semver:<4.17.21"
+  - id: sandbox-glob
+    action: deny
+    match:
+      type: pypi
+      client: { namespace: "sandbox-*" }
+`
+
+func newTestEngine(t *testing.T, body string) *Engine {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(path, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	if err != nil {
+		t.Fatalf("load policy: %v", err)
+	}
+	return e
+}
+
+func TestEvaluate(t *testing.T) {
+	e := newTestEngine(t, testPolicy)
+	cases := []struct {
+		name   string
+		req    core.PolicyRequest
+		allow  bool
+		ruleID string
+	}{
+		{"latest denied", core.PolicyRequest{ArtifactType: "oci", Upstream: "docker.io", Name: "library/nginx", Version: "latest"}, false, "block-floating-latest"},
+		{"pinned tag allowed", core.PolicyRequest{ArtifactType: "oci", Upstream: "docker.io", Name: "library/nginx", Version: "1.25"}, true, ""},
+		{"unapproved registry", core.PolicyRequest{ArtifactType: "oci", Upstream: "quay.io", Name: "foo/bar", Version: "1.0"}, false, "only-approved-registries"},
+		{"ghcr allowed", core.PolicyRequest{ArtifactType: "oci", Upstream: "ghcr.io", Name: "fluxcd/flux-cli", Version: "v2.3.0"}, true, ""},
+		{"scoped npm from other ns", core.PolicyRequest{ArtifactType: "npm", Upstream: "registry.npmjs.org", Name: "@acme/thing", Client: core.ClientIdentity{Namespace: "prod"}}, false, "internal-scope-only-from-ci"},
+		{"scoped npm from ci", core.PolicyRequest{ArtifactType: "npm", Upstream: "registry.npmjs.org", Name: "@acme/thing", Client: core.ClientIdentity{Namespace: "ci"}}, true, ""},
+		{"old lodash denied", core.PolicyRequest{ArtifactType: "npm", Upstream: "registry.npmjs.org", Name: "lodash", Version: "4.17.20"}, false, "kill-bad-lodash"},
+		{"fixed lodash allowed", core.PolicyRequest{ArtifactType: "npm", Upstream: "registry.npmjs.org", Name: "lodash", Version: "4.17.21"}, true, ""},
+		{"non-semver version never matches semver rule", core.PolicyRequest{ArtifactType: "npm", Upstream: "registry.npmjs.org", Name: "lodash", Version: "weird-build"}, true, ""},
+		{"namespace glob", core.PolicyRequest{ArtifactType: "pypi", Upstream: "pypi.org", Name: "requests", Client: core.ClientIdentity{Namespace: "sandbox-7"}}, false, "sandbox-glob"},
+		{"default allow", core.PolicyRequest{ArtifactType: "gomod", Upstream: "proxy.golang.org", Name: "golang.org/x/text", Version: "v0.17.0"}, true, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dec := e.Evaluate(context.Background(), tc.req)
+			if dec.Allow != tc.allow {
+				t.Fatalf("allow = %v, want %v (rule %q, reason %q)", dec.Allow, tc.allow, dec.RuleID, dec.Reason)
+			}
+			if dec.RuleID != tc.ruleID {
+				t.Fatalf("rule = %q, want %q", dec.RuleID, tc.ruleID)
+			}
+		})
+	}
+}
+
+func TestDefaultDeny(t *testing.T) {
+	e := newTestEngine(t, "version: 1\ndefault: deny\nrules: []\n")
+	dec := e.Evaluate(context.Background(), core.PolicyRequest{ArtifactType: "oci", Upstream: "docker.io", Name: "library/nginx", Version: "1.25"})
+	if dec.Allow {
+		t.Fatal("expected default deny")
+	}
+}
+
+func TestLoadErrors(t *testing.T) {
+	bad := []struct{ name, body string }{
+		{"bad version", "version: 2\nrules: []\n"},
+		{"bad default", "version: 1\ndefault: maybe\nrules: []\n"},
+		{"missing id", "version: 1\nrules: [{action: deny, match: {type: oci}}]\n"},
+		{"dup id", "version: 1\nrules: [{id: a, action: deny, match: {type: oci}}, {id: a, action: deny, match: {type: oci}}]\n"},
+		{"bad action", "version: 1\nrules: [{id: a, action: block, match: {type: oci}}]\n"},
+		{"empty match", "version: 1\nrules: [{id: a, action: deny, match: {}}]\n"},
+		{"unknown field", "version: 1\nrules: [{id: a, action: deny, match: {flavor: vanilla}}]\n"},
+		{"bad semver", "version: 1\nrules: [{id: a, action: deny, match: {version: 'semver:<<1'}}]\n"},
+	}
+	for _, tc := range bad {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := compile([]byte(tc.body)); err == nil {
+				t.Fatal("expected compile error")
+			}
+		})
+	}
+}
+
+func TestReloadKeepsOldPolicyOnError(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "policy.yaml")
+	if err := os.WriteFile(path, []byte("version: 1\ndefault: deny\nrules: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(path, slog.New(slog.NewTextHandler(os.Stderr, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("version: 9\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Reload(); err == nil {
+		t.Fatal("expected reload error")
+	}
+	dec := e.Evaluate(context.Background(), core.PolicyRequest{ArtifactType: "oci", Upstream: "x", Name: "y"})
+	if dec.Allow {
+		t.Fatal("previous default-deny policy should still be active")
+	}
+}

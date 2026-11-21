@@ -1,0 +1,29 @@
+# thefarm configuration. Copy to thefarm.yaml and adjust.
+listen: ":5000"
+
+# Base URL clients reach the farm at; used when rewriting index documents
+# (npm packuments, helm index.yaml) in later milestones.
+external_url: "http://localhost:5000"
+
+db_path: "data/thefarm.db"
+policy_path: "policy.yaml"
+
+# How long a mutable reference (an image tag) is served from cache before
+# revalidating against the upstream.
+tag_ttl: 5m
+
+s3:
+  bucket: thefarm
+  region: us-east-1
+  # Endpoint and credentials resolve via the standard AWS env chain
+  # (AWS_ENDPOINT_URL, AWS_CA_BUNDLE, AWS_SHARED_CREDENTIALS_FILE, ...), so
+  # with `eval "$(make -s emulator-env)"` nothing is needed here. To pin an
+  # endpoint explicitly instead:
+  #   endpoint: https://127.0.0.1:9297   # AWS Emulator
+  #   endpoint: http://127.0.0.1:4566    # Floci
+  use_path_style: true   # required by local emulators
+  create_bucket: true    # create the bucket at startup (dev convenience)
+
+# Upstream base-URL overrides, e.g. for a private mirror:
+# upstreams:
+#   my-registry.corp: https://registry.internal.corp

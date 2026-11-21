@@ -1,0 +1,30 @@
+# thefarm policy: ordered rules, first match wins, then `default` applies.
+# Reload a running farm with SIGHUP; a bad file keeps the previous policy.
+version: 1
+default: allow
+
+rules:
+  # Floating tags are not reproducible; force pinned versions.
+  - id: block-floating-latest
+    action: deny
+    reason: "Pin image tags; ':latest' is not reproducible"
+    match:
+      type: oci
+      version: latest
+
+  # Example: restrict image sources (uncomment to enforce).
+  # - id: only-approved-registries
+  #   action: deny
+  #   reason: "Only docker.io and ghcr.io are approved image sources"
+  #   match:
+  #     type: oci
+  #     upstream: { not: ["docker.io", "ghcr.io"] }
+
+  # Example: version-constraint deny (npm arrives in M2).
+  # - id: kill-bad-lodash
+  #   action: deny
+  #   reason: "CVE-2021-23337"
+  #   match:
+  #     type: npm
+  #     name: lodash
+  #     version: "semver:<4.17.21"
