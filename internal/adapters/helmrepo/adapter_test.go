@@ -192,7 +192,7 @@ func TestChartPullAndCache(t *testing.T) {
 	if res.StatusCode != http.StatusOK || !bytes.Equal(body, f.fake.chart) || f.fake.chartGets.Load() != cold {
 		t.Fatal("warm chart hit upstream or failed")
 	}
-	versions, _ := f.db.ListVersions(context.Background(), "helm", 10)
+	versions, _ := f.db.ListVersions(context.Background(), "helm", "", 10)
 	found := false
 	for _, v := range versions {
 		if v.Name == "redis" && v.Version == "1.0.0" {

@@ -92,7 +92,7 @@ func adapterLabel(path string) string {
 		seg = seg[:i]
 	}
 	switch seg {
-	case "v2", "npm", "helm", "pypi", "gomod", "crates", "generic", "api", "ui", "metrics", "healthz":
+	case "v2", "npm", "helm", "pypi", "gomod", "crates", "generic", "api", "mcp", "ui", "metrics", "healthz":
 		return seg
 	}
 	return "other"

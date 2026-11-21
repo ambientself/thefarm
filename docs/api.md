@@ -42,6 +42,34 @@ Recent policy decisions, newest first. `limit` (default 100, cap 1000).
 Fields: `at`, `allowed`, `rule_id` (empty = default applied), `reason`,
 `artifact_type`, `upstream`, `name`, `version`, `client_ip`, `client_ns`.
 
+### GET /api/v1/artifacts parameters
+
+`type` filters by artifact type; `q` substring-matches name, upstream, and
+version; `limit` caps rows (default 200, cap 1000).
+
+## MCP server
+
+`/mcp` speaks the Model Context Protocol (streamable HTTP, stateless) so AI
+agents can use the farm directly:
+
+```bash
+claude mcp add --transport http thefarm http://farm:5050/mcp
+```
+
+Tools (all read-only):
+
+| tool | what it answers |
+|---|---|
+| `list_artifacts` | what the cluster actually pulls (type/query/limit filters) |
+| `list_pulls` | recent pulls with cache outcome and client identity |
+| `list_policy_decisions` | recent verdicts per rule (`denied_only` filter) |
+| `check_policy` | dry-run: would this type/upstream/name/version be allowed, and which rule decides? Nothing is fetched or recorded. |
+| `get_policy` | the live policy YAML |
+| `store_usage` | cache totals and artifact counts per type |
+
+Like `/api/v1`, the endpoint is unauthenticated today — expose it only where
+the farm itself is reachable.
+
 ## Health
 
 `GET /healthz` returns `ok`.

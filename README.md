@@ -70,6 +70,10 @@ Working end to end today:
   gone from S3 heals by refetching instead of erroring — matters when a dev
   emulator loses state but SQLite survives), and UI filters (type, verdict,
   free text).
+- **MCP server**: `/mcp` exposes the inventory and policy to AI agents over
+  the Model Context Protocol (`claude mcp add --transport http thefarm
+  http://farm:5050/mcp`) — including `check_policy`, a dry run that answers
+  "would the cluster be allowed to pull this?" before a dependency is added.
 
 Plus policy enforcement, the inventory API, and the UI across all of them.
 See the roadmap at the bottom.
@@ -148,7 +152,8 @@ Values are exact strings, `**` globs, lists (OR), `{not: ...}`, or
 ## API
 
 `/api/v1` is a stable, versioned JSON surface meant for automation and AI
-agents as well as humans — see [docs/api.md](docs/api.md).
+agents as well as humans, and `/mcp` serves the same data (plus a policy
+dry-run) over the Model Context Protocol — see [docs/api.md](docs/api.md).
 
 ## Architecture (short version)
 
@@ -171,4 +176,5 @@ serve path.
 - ~~**M5** in-cluster: Helm chart, TLS + containerd mirrors, client identity~~ ✓
 - ~~**M6** cache GC, Prometheus metrics, upstream credentials, UI filters,
   CAS/metadata drift recovery~~ ✓
-- Later: vulnerability scanning over the inventory, air-gap export/import, MCP server over the API
+- ~~MCP server over the API~~ ✓
+- Later: vulnerability scanning over the inventory, air-gap export/import

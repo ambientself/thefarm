@@ -274,7 +274,7 @@ func TestPullThrough(t *testing.T) {
 	}
 
 	// Inventory recorded the artifact.
-	versions, err := f.db.ListVersions(context.Background(), "oci", 10)
+	versions, err := f.db.ListVersions(context.Background(), "oci", "", 10)
 	if err != nil {
 		t.Fatal(err)
 	}

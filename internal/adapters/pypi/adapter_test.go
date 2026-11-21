@@ -202,7 +202,7 @@ func TestJSONIndexRewriteAndFile(t *testing.T) {
 		t.Fatalf("metadata status %d: %s", res.StatusCode, body)
 	}
 
-	versions, _ := f.db.ListVersions(context.Background(), "pypi", 10)
+	versions, _ := f.db.ListVersions(context.Background(), "pypi", "", 10)
 	found := false
 	for _, v := range versions {
 		if v.Name == "left-pad" && v.Version == "1.3.0" {

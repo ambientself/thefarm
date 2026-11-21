@@ -182,7 +182,7 @@ func TestModuleFlow(t *testing.T) {
 		t.Fatalf("warm requests hit upstream: %d -> %d", cold, got)
 	}
 
-	versions, _ := f.db.ListVersions(context.Background(), "gomod", 10)
+	versions, _ := f.db.ListVersions(context.Background(), "gomod", "", 10)
 	found := false
 	for _, v := range versions {
 		if v.Name == "golang.org/x/text" && v.Version == "v0.17.0" {

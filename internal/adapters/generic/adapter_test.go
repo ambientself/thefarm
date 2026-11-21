@@ -146,7 +146,7 @@ func TestRedirectFollowAndCache(t *testing.T) {
 		t.Fatal("warm fetch hit upstream or failed")
 	}
 	// The signed CDN URL must not be a cache key anywhere.
-	versions, _ := f.db.ListVersions(context.Background(), "generic", 10)
+	versions, _ := f.db.ListVersions(context.Background(), "generic", "", 10)
 	for _, v := range versions {
 		if strings.Contains(v.Name, "signed") {
 			t.Fatalf("signed URL leaked into inventory: %+v", v)

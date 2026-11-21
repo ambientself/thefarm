@@ -18,7 +18,8 @@ func Routes(s *core.Services) chi.Router {
 	r := chi.NewRouter()
 	r.Get("/artifacts", func(w http.ResponseWriter, req *http.Request) {
 		typ := req.URL.Query().Get("type")
-		items, err := s.Meta.ListVersions(req.Context(), typ, limitParam(req, 200, 1000))
+		q := req.URL.Query().Get("q")
+		items, err := s.Meta.ListVersions(req.Context(), typ, q, limitParam(req, 200, 1000))
 		writeJSON(w, items, err)
 	})
 	r.Get("/pulls", func(w http.ResponseWriter, req *http.Request) {

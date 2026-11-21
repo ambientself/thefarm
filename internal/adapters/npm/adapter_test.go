@@ -220,7 +220,7 @@ func TestTarballIntegrityAndCache(t *testing.T) {
 	}
 
 	// Inventory has the version row.
-	versions, _ := f.db.ListVersions(context.Background(), "npm", 10)
+	versions, _ := f.db.ListVersions(context.Background(), "npm", "", 10)
 	found := false
 	for _, v := range versions {
 		if v.Name == "left-pad" && v.Version == "1.3.0" {

@@ -190,7 +190,7 @@ func TestIndexAndDownload(t *testing.T) {
 		t.Fatal("warm download hit upstream or failed")
 	}
 
-	versions, _ := f.db.ListVersions(context.Background(), "crates", 10)
+	versions, _ := f.db.ListVersions(context.Background(), "crates", "", 10)
 	found := false
 	for _, v := range versions {
 		if v.Name == "serde" && v.Version == "1.0.0" {

@@ -325,13 +325,15 @@ type VersionSummary struct {
 }
 
 // ListVersions returns inventory rows, newest activity first. typ filters by
-// artifact type when non-empty.
-func (d *DB) ListVersions(ctx context.Context, typ string, limit int) ([]VersionSummary, error) {
+// artifact type; q substring-matches name, upstream, and version (both
+// optional, empty = no filter).
+func (d *DB) ListVersions(ctx context.Context, typ, q string, limit int) ([]VersionSummary, error) {
 	rows, err := d.sql.QueryContext(ctx, `
 		SELECT a.type, a.upstream, a.name, v.version, v.digest, v.size, v.first_seen, v.last_pulled, v.pull_count
 		FROM versions v JOIN artifacts a ON a.id = v.artifact_id
 		WHERE (?1 = '' OR a.type = ?1)
-		ORDER BY v.last_pulled DESC LIMIT ?2`, typ, limit)
+		  AND (?2 = '' OR a.name LIKE '%'||?2||'%' OR a.upstream LIKE '%'||?2||'%' OR v.version LIKE '%'||?2||'%')
+		ORDER BY v.last_pulled DESC LIMIT ?3`, typ, q, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -343,6 +345,25 @@ func (d *DB) ListVersions(ctx context.Context, typ string, limit int) ([]Version
 			return nil, err
 		}
 		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// ArtifactCounts returns the number of distinct artifacts per type.
+func (d *DB) ArtifactCounts(ctx context.Context) (map[string]int64, error) {
+	rows, err := d.sql.QueryContext(ctx, `SELECT type, COUNT(*) FROM artifacts GROUP BY type`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var typ string
+		var n int64
+		if err := rows.Scan(&typ, &n); err != nil {
+			return nil, err
+		}
+		out[typ] = n
 	}
 	return out, rows.Err()
 }
