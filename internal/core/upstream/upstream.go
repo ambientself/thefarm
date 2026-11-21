@@ -51,7 +51,7 @@ func (r *Resolver) Resolve(artifactType, hostKey string) (core.Upstream, error) 
 	switch artifactType {
 	case "oci":
 		return r.resolveOCI(hostKey)
-	case "npm", "helm", "generic":
+	case "npm", "helm", "pypi", "gomod", "generic":
 		return r.resolveHTTP(hostKey)
 	default:
 		return nil, fmt.Errorf("artifact type %q not yet supported", artifactType)

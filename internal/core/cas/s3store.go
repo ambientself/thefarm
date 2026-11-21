@@ -4,13 +4,15 @@
 package cas
 
 import (
-	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"hash"
 	"io"
 	"net/http"
+	"net/url"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awsconfig "github.com/aws/aws-sdk-go-v2/config"
@@ -22,11 +24,6 @@ import (
 
 	"github.com/ambientself/thefarm/internal/config"
 )
-
-// maxBufferedPut bounds Put calls with an unknown digest (metadata documents:
-// manifests, packuments, index pages). Large blobs always arrive with a known
-// digest and stream through multipart upload.
-const maxBufferedPut = 32 << 20
 
 // ErrNotFound is returned by Get for absent digests.
 var ErrNotFound = errors.New("cas: not found")
@@ -93,8 +90,9 @@ func (s *S3Store) key(d digest.Digest) string {
 // Put streams r into the bucket. With a known expected digest the upload goes
 // straight to the final key while hashing; a mismatch at EOF surfaces as a
 // read error, which makes the uploader abort (multipart) before completion —
-// nothing is committed. With an unknown digest the content is buffered (small
-// metadata documents only), hashed, then written.
+// nothing is committed. With an unknown digest the content streams to a
+// temporary key while hashing, then is server-side copied to its digest key —
+// no buffering, no size cap.
 func (s *S3Store) Put(ctx context.Context, r io.Reader, expected digest.Digest) (digest.Digest, int64, error) {
 	if expected != "" {
 		if err := expected.Validate(); err != nil {
@@ -111,23 +109,35 @@ func (s *S3Store) Put(ctx context.Context, r io.Reader, expected digest.Digest) 
 		}
 		return expected, vr.n, nil
 	}
-	buf, err := io.ReadAll(io.LimitReader(r, maxBufferedPut+1))
-	if err != nil {
-		return "", 0, fmt.Errorf("cas put: read: %w", err)
-	}
-	if len(buf) > maxBufferedPut {
-		return "", 0, fmt.Errorf("cas put: content exceeds %d bytes with no expected digest", maxBufferedPut)
-	}
-	d := digest.FromBytes(buf)
-	_, err = s.client.PutObject(ctx, &s3.PutObjectInput{
+
+	var rnd [16]byte
+	rand.Read(rnd[:])
+	tmpKey := s.prefix + "tmp/" + hex.EncodeToString(rnd[:])
+	h := digest.Canonical.Hash()
+	vr := &verifyReader{r: r, h: h} // no expected: hashes and counts only
+	if _, err := s.up.Upload(ctx, &s3.PutObjectInput{
 		Bucket: &s.bucket,
-		Key:    aws.String(s.key(d)),
-		Body:   bytes.NewReader(buf),
-	})
-	if err != nil {
-		return "", 0, fmt.Errorf("cas put %s: %w", d, err)
+		Key:    aws.String(tmpKey),
+		Body:   vr,
+	}); err != nil {
+		return "", 0, fmt.Errorf("cas put tmp: %w", err)
 	}
-	return d, int64(len(buf)), nil
+	d := digest.NewDigest(digest.Canonical, h)
+	_, err := s.client.CopyObject(ctx, &s3.CopyObjectInput{
+		Bucket:     &s.bucket,
+		Key:        aws.String(s.key(d)),
+		CopySource: aws.String(url.PathEscape(s.bucket + "/" + tmpKey)),
+	})
+	if _, derr := s.client.DeleteObject(ctx, &s3.DeleteObjectInput{
+		Bucket: &s.bucket, Key: aws.String(tmpKey),
+	}); derr != nil && err == nil {
+		// Copy succeeded; a leaked tmp object is only garbage, not an error.
+		err = nil
+	}
+	if err != nil {
+		return "", 0, fmt.Errorf("cas put %s (copy from tmp): %w", d, err)
+	}
+	return d, vr.n, nil
 }
 
 // Get returns a seekable reader over the object, backed by ranged GETs.
@@ -191,13 +201,13 @@ func isNotFound(err error) bool {
 	return false
 }
 
-// verifyReader hashes everything read through it and, at EOF, turns a digest
-// mismatch into a read error so the consumer (the S3 uploader) fails before
-// committing.
+// verifyReader hashes everything read through it. With an expected digest it
+// turns a mismatch at EOF into a read error so the consumer (the S3 uploader)
+// fails before committing; without one it only hashes and counts.
 type verifyReader struct {
 	r        io.Reader
 	h        hash.Hash
-	expected digest.Digest
+	expected digest.Digest // "" = hash only
 	n        int64
 }
 
@@ -207,7 +217,7 @@ func (v *verifyReader) Read(p []byte) (int, error) {
 		v.h.Write(p[:n])
 		v.n += int64(n)
 	}
-	if errors.Is(err, io.EOF) {
+	if v.expected != "" && errors.Is(err, io.EOF) {
 		got := digest.NewDigest(v.expected.Algorithm(), v.h)
 		if got != v.expected {
 			return n, fmt.Errorf("cas: digest mismatch: got %s, want %s", got, v.expected)

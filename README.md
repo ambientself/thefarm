@@ -22,8 +22,8 @@ docker pull  farm:5050/docker.io/library/alpine:3.20     # OCI Distribution API
 helm pull    oci://farm:5050/ghcr.io/org/chart           # OCI charts work too
 npm install --registry=http://farm:5050/npm/registry.npmjs.org
 helm repo add jetstack http://farm:5050/helm/charts.jetstack.io
-pip install --index-url http://farm:5050/pypi/pypi.org/simple    # (M3)
-GOPROXY=http://farm:5050/gomod go mod download                   # (M3)
+pip install --index-url http://farm:5050/pypi/pypi.org/simple
+GOPROXY=http://farm:5050/gomod/proxy.golang.org go mod download
 ```
 
 ## Status
@@ -38,6 +38,14 @@ Working end to end today:
   caching, scoped packages, semver policy rules in npm's own error output.
 - **Classic Helm repos** (M2): index.yaml with chart URLs rewritten (absolute,
   relative, and cross-host), charts cached by digest.
+- **PyPI** (M3): PEP 503 HTML and PEP 691 JSON simple indexes, file URLs
+  rewritten with the expected sha256 embedded in the farm path (so files are
+  verified server-side; `#sha256=` fragments preserved for pip), PEP 658
+  `.metadata` sidecars, PEP 503 name canonicalization redirects.
+- **Go modules** (M3): the GOPROXY protocol — immutable `.info`/`.mod`/`.zip`
+  cached forever, `@v/list`/`@latest` on the tag TTL, and the `/sumdb`
+  passthrough so `GOSUMDB=sum.golang.org` verification keeps working through
+  the farm.
 
 Plus policy enforcement, the inventory API, and the UI across all of them.
 See the roadmap at the bottom.
@@ -77,6 +85,8 @@ crane pull localhost:5050/ghcr.io/fluxcd/flux-cli:v2.3.0 flux.tar
 crane pull localhost:5050/docker.io/library/nginx:latest x.tar   # 403: policy rule block-floating-latest
 npm install left-pad --registry=http://localhost:5050/npm/registry.npmjs.org
 helm repo add jetstack http://localhost:5050/helm/charts.jetstack.io && helm pull jetstack/cert-manager
+pip install requests --index-url http://localhost:5050/pypi/pypi.org/simple
+GOPROXY=http://localhost:5050/gomod/proxy.golang.org go mod download golang.org/x/text@latest
 curl -s localhost:5050/api/v1/artifacts | jq                     # the inventory
 open http://localhost:5050/ui
 ```
@@ -132,7 +142,7 @@ serve path.
 ## Roadmap
 
 - ~~**M2** npm + classic Helm repos~~ ✓
-- **M3** PyPI (PEP 503/691/658) + Go module proxy (incl. sumdb passthrough)
+- ~~**M3** PyPI + Go module proxy~~ ✓
 - **M4** crates.io sparse index + generic HTTP(S) artifacts (GitHub releases, apt)
 - **M5** in-cluster: Helm chart, TLS + containerd mirror config, client pod/namespace identity
 - **M6** cache GC, Prometheus metrics, upstream credentials, UI filters
