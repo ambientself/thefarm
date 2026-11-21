@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"strconv"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -33,16 +35,91 @@ type TLSConfig struct {
 // Enabled reports whether TLS serving is configured.
 func (t TLSConfig) Enabled() bool { return t.CertFile != "" && t.KeyFile != "" }
 
+// ByteSize is a byte count that unmarshals from a plain integer or a string
+// with a binary unit suffix: "512MB", "10GiB", "1.5TB" (KB/MB/... and
+// KiB/MiB/... are both 1024-based).
+type ByteSize int64
+
+// UnmarshalYAML implements yaml.Unmarshaler.
+func (b *ByteSize) UnmarshalYAML(value *yaml.Node) error {
+	var raw string
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	n, err := ParseByteSize(raw)
+	if err != nil {
+		return err
+	}
+	*b = n
+	return nil
+}
+
+// ParseByteSize parses "123", "512MB", "10GiB", "1.5TB".
+func ParseByteSize(s string) (ByteSize, error) {
+	s = strings.TrimSpace(s)
+	units := []struct {
+		suffix string
+		mult   float64
+	}{
+		{"TiB", 1 << 40}, {"TB", 1 << 40}, {"T", 1 << 40},
+		{"GiB", 1 << 30}, {"GB", 1 << 30}, {"G", 1 << 30},
+		{"MiB", 1 << 20}, {"MB", 1 << 20}, {"M", 1 << 20},
+		{"KiB", 1 << 10}, {"KB", 1 << 10}, {"K", 1 << 10},
+		{"B", 1},
+	}
+	mult := 1.0
+	num := s
+	for _, u := range units {
+		if strings.HasSuffix(strings.ToUpper(s), strings.ToUpper(u.suffix)) {
+			mult = u.mult
+			num = strings.TrimSpace(s[:len(s)-len(u.suffix)])
+			break
+		}
+	}
+	f, err := strconv.ParseFloat(num, 64)
+	if err != nil || f < 0 {
+		return 0, fmt.Errorf("invalid byte size %q", s)
+	}
+	return ByteSize(f * mult), nil
+}
+
+// GCConfig bounds the blob cache. A zero MaxBytes disables GC.
+type GCConfig struct {
+	MaxBytes ByteSize      `yaml:"max_bytes"` // evict LRU blobs above this total
+	Interval time.Duration `yaml:"interval"`  // sweep cadence (default 15m)
+	MinAge   time.Duration `yaml:"min_age"`   // never evict blobs accessed this recently (default 5m)
+}
+
+// UpstreamConfig configures one upstream host key. In YAML it is either a
+// bare string (a base-URL override, the pre-M6 form) or a mapping with url
+// and credentials. Username/password values are environment-expanded
+// (${DOCKERHUB_TOKEN}), so secrets stay out of the config file.
+type UpstreamConfig struct {
+	URL      string `yaml:"url"`      // optional base URL override
+	Username string `yaml:"username"` // optional; enables upstream auth
+	Password string `yaml:"password"`
+}
+
+// UnmarshalYAML implements yaml.Unmarshaler, accepting a scalar or a mapping.
+func (u *UpstreamConfig) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.ScalarNode {
+		return value.Decode(&u.URL)
+	}
+	type plain UpstreamConfig
+	return value.Decode((*plain)(u))
+}
+
 // Config is the top-level configuration.
 type Config struct {
-	Listen      string            `yaml:"listen"`
-	ExternalURL string            `yaml:"external_url"` // base URL clients reach us at (index rewriting)
-	DBPath      string            `yaml:"db_path"`
-	PolicyPath  string            `yaml:"policy_path"`
-	S3          S3Config          `yaml:"s3"`
-	TLS         TLSConfig         `yaml:"tls"`
-	Upstreams   map[string]string `yaml:"upstreams"` // host key -> base URL override
-	TagTTL      time.Duration     `yaml:"tag_ttl"`   // freshness window for mutable refs (tags)
+	Listen      string                    `yaml:"listen"`
+	ExternalURL string                    `yaml:"external_url"` // base URL clients reach us at (index rewriting)
+	DBPath      string                    `yaml:"db_path"`
+	PolicyPath  string                    `yaml:"policy_path"`
+	S3          S3Config                  `yaml:"s3"`
+	TLS         TLSConfig                 `yaml:"tls"`
+	Upstreams   map[string]UpstreamConfig `yaml:"upstreams"` // host key -> override/credentials
+	GC          GCConfig                  `yaml:"gc"`
+	TagTTL      time.Duration             `yaml:"tag_ttl"` // freshness window for mutable refs (tags)
 }
 
 // Default returns the built-in defaults.
@@ -78,6 +155,17 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.TagTTL <= 0 {
 		cfg.TagTTL = 5 * time.Minute
+	}
+	if cfg.GC.Interval <= 0 {
+		cfg.GC.Interval = 15 * time.Minute
+	}
+	if cfg.GC.MinAge <= 0 {
+		cfg.GC.MinAge = 5 * time.Minute
+	}
+	for host, up := range cfg.Upstreams {
+		up.Username = os.ExpandEnv(up.Username)
+		up.Password = os.ExpandEnv(up.Password)
+		cfg.Upstreams[host] = up
 	}
 	return cfg, nil
 }

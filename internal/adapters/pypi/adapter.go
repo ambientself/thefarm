@@ -121,7 +121,7 @@ func (a *Adapter) index(w http.ResponseWriter, r *http.Request, hostkey, project
 	}
 
 	key := fmt.Sprintf("pypi:%s:simple:%s:%s", hostkey, project, acceptProfile(r.Header.Values("Accept")))
-	ptr, err := a.s.Meta.GetPointer(ctx, key)
+	ptr, err := a.s.LivePointer(ctx, key)
 	if err != nil {
 		a.internalError(w, "pointer lookup", err)
 		return
@@ -311,7 +311,7 @@ func (a *Adapter) file(w http.ResponseWriter, r *http.Request, shaHex, hostkey, 
 	}
 
 	key := fmt.Sprintf("pypi:file:%s:%s", hostkey, fpath)
-	if ptr, _ := a.s.Meta.GetPointer(ctx, key); ptr != nil {
+	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
 		a.serveFile(w, r, ptr, true)
 		return
 	}

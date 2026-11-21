@@ -62,6 +62,14 @@ Working end to end today:
   TLS (cert-manager), and client identity: in-pod fetches resolve to
   pod/namespace, node-level containerd pulls to `node/<name>` (InternalIP and
   pod-CIDR gateway mapping). End-to-end script: [test/e2e-kind.sh](test/e2e-kind.sh).
+- **Operations** (M6): cache GC (LRU eviction above a size cap — the
+  inventory is history and is never evicted; evicted content transparently
+  refetches on its next pull), Prometheus `/metrics`, per-upstream
+  credentials (`upstreams.docker.io.username/password`, env-expanded — raises
+  Docker Hub rate limits), drift recovery (a cached pointer whose blob is
+  gone from S3 heals by refetching instead of erroring — matters when a dev
+  emulator loses state but SQLite survives), and UI filters (type, verdict,
+  free text).
 
 Plus policy enforcement, the inventory API, and the UI across all of them.
 See the roadmap at the bottom.
@@ -161,7 +169,6 @@ serve path.
 - ~~**M3** PyPI + Go module proxy~~ ✓
 - ~~**M4** crates.io sparse index + generic HTTP(S) artifacts~~ ✓
 - ~~**M5** in-cluster: Helm chart, TLS + containerd mirrors, client identity~~ ✓
-- **M6** cache GC, Prometheus metrics, upstream credentials (Docker Hub rate
-  limits), UI filters, CAS/metadata drift recovery (refetch when a pointer's
-  blob is gone — matters when a dev S3 emulator loses state but SQLite survives)
+- ~~**M6** cache GC, Prometheus metrics, upstream credentials, UI filters,
+  CAS/metadata drift recovery~~ ✓
 - Later: vulnerability scanning over the inventory, air-gap export/import, MCP server over the API

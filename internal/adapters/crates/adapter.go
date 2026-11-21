@@ -122,7 +122,7 @@ func (a *Adapter) configJSON(w http.ResponseWriter, r *http.Request, hostkey str
 // loadConfig returns the upstream's original config.json (cached).
 func (a *Adapter) loadConfig(ctx context.Context, hostkey string) ([]byte, *meta.Pointer, error) {
 	key := configKey(hostkey)
-	ptr, _ := a.s.Meta.GetPointer(ctx, key)
+	ptr, _ := a.s.LivePointer(ctx, key)
 	if ptr != nil && ptr.Fresh() {
 		if raw, err := a.readBlob(ctx, ptr.BlobDigest); err == nil {
 			return raw, ptr, nil
@@ -158,7 +158,7 @@ func (a *Adapter) indexFile(w http.ResponseWriter, r *http.Request, hostkey, sub
 	}
 
 	key := fmt.Sprintf("crates:%s:index:%s", hostkey, sub)
-	ptr, _ := a.s.Meta.GetPointer(ctx, key)
+	ptr, _ := a.s.LivePointer(ctx, key)
 	if ptr == nil || !ptr.Fresh() {
 		_, err, _ := a.s.Flight.Do(key, func() (any, error) {
 			ferr := a.fetchSmall(ctx, hostkey, "/"+sub, key, int64(a.s.Config.TagTTL.Seconds()), ptr)
@@ -219,7 +219,7 @@ func (a *Adapter) download(w http.ResponseWriter, r *http.Request, hostkey, crat
 	}
 
 	key := fmt.Sprintf("crates:%s:crate:%s/%s", hostkey, crate, version)
-	if ptr, _ := a.s.Meta.GetPointer(ctx, key); ptr != nil {
+	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
 		a.serveCrate(w, r, ptr, true)
 		return
 	}
@@ -350,7 +350,7 @@ func (a *Adapter) streamCrateCold(w http.ResponseWriter, r *http.Request, hostke
 func (a *Adapter) lookupCksum(ctx context.Context, hostkey, crate, version string) (string, error) {
 	sub := indexPathFor(crate)
 	key := fmt.Sprintf("crates:%s:index:%s", hostkey, sub)
-	ptr, _ := a.s.Meta.GetPointer(ctx, key)
+	ptr, _ := a.s.LivePointer(ctx, key)
 	if ptr == nil {
 		_, err, _ := a.s.Flight.Do(key, func() (any, error) {
 			return nil, a.fetchSmall(ctx, hostkey, "/"+sub, key, int64(a.s.Config.TagTTL.Seconds()), nil)

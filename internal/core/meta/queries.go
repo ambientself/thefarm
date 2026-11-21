@@ -153,6 +153,14 @@ func (d *DB) PutPointer(ctx context.Context, p Pointer) error {
 	return err
 }
 
+// DeletePointer removes a pointer (dangling after store loss, or evicted).
+func (d *DB) DeletePointer(ctx context.Context, key string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, err := d.sql.ExecContext(ctx, `DELETE FROM pointer_cache WHERE cache_key=?`, key)
+	return err
+}
+
 // TouchPointer refreshes a pointer's fetch time after a 304 revalidation.
 func (d *DB) TouchPointer(ctx context.Context, key string) error {
 	d.mu.Lock()
@@ -160,6 +168,66 @@ func (d *DB) TouchPointer(ctx context.Context, key string) error {
 	_, err := d.sql.ExecContext(ctx,
 		`UPDATE pointer_cache SET fetched_at=? WHERE cache_key=?`, now(), key)
 	return err
+}
+
+// --- garbage collection ---
+
+// BlobUsage returns the total size and count of tracked blobs.
+func (d *DB) BlobUsage(ctx context.Context) (bytes, count int64, err error) {
+	err = d.sql.QueryRowContext(ctx,
+		`SELECT COALESCE(SUM(size),0), COUNT(*) FROM blobs`).Scan(&bytes, &count)
+	return bytes, count, err
+}
+
+// BlobLRU describes one eviction candidate.
+type BlobLRU struct {
+	Digest       string
+	Size         int64
+	LastAccessed int64
+}
+
+// LRUBlobs returns up to limit blobs ordered least-recently-accessed first,
+// skipping blobs accessed after cutoff (don't race in-flight pulls).
+func (d *DB) LRUBlobs(ctx context.Context, cutoff int64, limit int) ([]BlobLRU, error) {
+	rows, err := d.sql.QueryContext(ctx, `
+		SELECT digest, size, last_accessed FROM blobs
+		WHERE last_accessed < ? ORDER BY last_accessed ASC LIMIT ?`, cutoff, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []BlobLRU
+	for rows.Next() {
+		var b BlobLRU
+		if err := rows.Scan(&b.Digest, &b.Size, &b.LastAccessed); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// ForgetBlob removes a blob's cache metadata after eviction: its row and any
+// pointers that resolve to it. Inventory rows (artifacts, versions) and
+// version_blobs links are kept — the links remain the allow-gate that lets an
+// evicted blob be refetched by digest on the next pull.
+func (d *DB) ForgetBlob(ctx context.Context, dgst string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, q := range []string{
+		`DELETE FROM pointer_cache WHERE blob_digest=?`,
+		`DELETE FROM blobs WHERE digest=?`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, dgst); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // --- events (written by the inventory batcher) ---

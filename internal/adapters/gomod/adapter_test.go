@@ -121,10 +121,10 @@ func newFarm(t *testing.T) *farm {
 	}
 	services := &core.Services{
 		Store: cas.NewMem(), Meta: db, Policy: engine, Inventory: syncRecorder{db},
-		Upstreams: upstream.NewResolver(map[string]string{
+		Upstreams: upstream.NewResolver(upstream.Overrides(map[string]string{
 			"fake.proxy": fake.srv.URL,
 			"fake.sumdb": fake.srv.URL,
-		}, log),
+		}), log),
 		Flight: &singleflight.Group{}, Log: log, Config: config.Default(),
 	}
 	handler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{})

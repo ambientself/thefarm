@@ -6,10 +6,13 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/ambientself/thefarm/internal/core"
 	"github.com/ambientself/thefarm/internal/kubeid"
+	"github.com/ambientself/thefarm/internal/metrics"
 )
 
 func requestID(next http.Handler) http.Handler {
@@ -65,10 +68,32 @@ func accessLog(log *slog.Logger) func(http.Handler) http.Handler {
 			sw := &statusWriter{ResponseWriter: w}
 			start := time.Now()
 			next.ServeHTTP(sw, r)
+			adapter := adapterLabel(r.URL.Path)
+			code := sw.status
+			if code == 0 {
+				code = http.StatusOK // nothing written = implicit 200
+			}
+			metrics.HTTPRequests.WithLabelValues(adapter, r.Method, strconv.Itoa(code)).Inc()
+			metrics.HTTPDuration.WithLabelValues(adapter).Observe(time.Since(start).Seconds())
 			log.Info("request",
 				"method", r.Method, "path", r.URL.Path, "status", sw.status,
 				"bytes", sw.bytes, "dur_ms", time.Since(start).Milliseconds(),
 				"remote", r.RemoteAddr)
 		})
 	}
+}
+
+// adapterLabel maps a request path to a bounded metric label (the first path
+// segment for known mounts, "other" for anything else — label cardinality
+// must not follow client paths).
+func adapterLabel(path string) string {
+	seg := strings.TrimPrefix(path, "/")
+	if i := strings.Index(seg, "/"); i >= 0 {
+		seg = seg[:i]
+	}
+	switch seg {
+	case "v2", "npm", "helm", "pypi", "gomod", "crates", "generic", "api", "ui", "metrics", "healthz":
+		return seg
+	}
+	return "other"
 }

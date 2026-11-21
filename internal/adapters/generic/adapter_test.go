@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/ambientself/thefarm/internal/config"
@@ -86,9 +87,10 @@ rules:
 `
 
 type farm struct {
-	srv  *httptest.Server
-	db   *meta.DB
-	fake *fakeOrigin
+	srv   *httptest.Server
+	db    *meta.DB
+	fake  *fakeOrigin
+	store *cas.MemStore
 }
 
 func newFarm(t *testing.T) *farm {
@@ -107,15 +109,16 @@ func newFarm(t *testing.T) *farm {
 	if err != nil {
 		t.Fatal(err)
 	}
+	store := cas.NewMem()
 	services := &core.Services{
-		Store: cas.NewMem(), Meta: db, Policy: engine, Inventory: syncRecorder{db},
-		Upstreams: upstream.NewResolver(map[string]string{"fake.origin": fake.srv.URL}, log),
+		Store: store, Meta: db, Policy: engine, Inventory: syncRecorder{db},
+		Upstreams: upstream.NewResolver(upstream.Overrides(map[string]string{"fake.origin": fake.srv.URL}), log),
 		Flight:    &singleflight.Group{}, Log: log, Config: config.Default(),
 	}
 	handler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{})
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	return &farm{srv: srv, db: db, fake: fake}
+	return &farm{srv: srv, db: db, fake: fake, store: store}
 }
 
 func get(t *testing.T, url string) (*http.Response, []byte) {
@@ -185,6 +188,52 @@ func TestPolicyDeny(t *testing.T) {
 	}
 	if f.fake.gets.Load() != 0 {
 		t.Fatal("denied fetch reached upstream")
+	}
+}
+
+// TestDriftRecovery: the store loses a cached blob (dev emulator restart, GC)
+// while its pointer survives in SQLite. The next request must refetch from
+// upstream instead of failing.
+func TestDriftRecovery(t *testing.T) {
+	f := newFarm(t)
+	ctx := context.Background()
+	u := f.srv.URL + "/generic/fake.origin/cli/cli/releases/download/v2.64.0/gh.tar.gz"
+	res, body := get(t, u)
+	if res.StatusCode != http.StatusOK || !bytes.Equal(body, f.fake.tarball) {
+		t.Fatalf("cold: %d", res.StatusCode)
+	}
+	cold := f.fake.gets.Load()
+
+	// Simulate store loss: delete the blob the pointer references.
+	ptr, err := f.db.GetPointer(ctx, "generic:fake.origin:cli/cli/releases/download/v2.64.0/gh.tar.gz")
+	if err != nil || ptr == nil {
+		t.Fatalf("pointer missing: %v", err)
+	}
+	if err := f.store.Delete(ctx, digest.Digest(ptr.BlobDigest)); err != nil {
+		t.Fatal(err)
+	}
+
+	res, body = get(t, u)
+	if res.StatusCode != http.StatusOK || !bytes.Equal(body, f.fake.tarball) {
+		t.Fatalf("drift recovery: %d (%d bytes)", res.StatusCode, len(body))
+	}
+	if f.fake.gets.Load() != cold+1 {
+		t.Fatalf("expected one recovery refetch, upstream gets %d -> %d", cold, f.fake.gets.Load())
+	}
+	if has, _ := f.store.Has(ctx, digest.Digest(ptr.BlobDigest)); !has {
+		t.Fatal("recovered blob not re-cached")
+	}
+}
+
+func TestMetricsEndpoint(t *testing.T) {
+	f := newFarm(t)
+	get(t, f.srv.URL+"/generic/fake.origin/Packages.gz")
+	res, body := get(t, f.srv.URL+"/metrics")
+	if res.StatusCode != http.StatusOK || !strings.Contains(string(body), "thefarm_http_requests_total") {
+		t.Fatalf("metrics: %d", res.StatusCode)
+	}
+	if !strings.Contains(string(body), `thefarm_upstream_requests_total{code="200",host="fake.origin"}`) {
+		t.Fatal("upstream metric missing")
 	}
 }
 

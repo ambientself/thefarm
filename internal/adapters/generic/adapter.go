@@ -71,7 +71,7 @@ func (a *Adapter) serve(w http.ResponseWriter, r *http.Request) {
 	}
 
 	key := fmt.Sprintf("generic:%s:%s", hostkey, fpath)
-	ptr, _ := a.s.Meta.GetPointer(ctx, key)
+	ptr, _ := a.s.LivePointer(ctx, key)
 	if ptr != nil && ptr.Fresh() {
 		a.serveCached(w, r, ptr, true)
 		return

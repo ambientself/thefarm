@@ -23,6 +23,10 @@
   nav { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
   nav button { background: var(--chip); color: var(--fg); border: 1px solid var(--line); border-radius: 999px; padding: 4px 14px; cursor: pointer; font: inherit; font-size: 13px; }
   nav button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); font-weight: 600; }
+  .filters { display: flex; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+  .filters select, .filters input { background: var(--bg); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; padding: 4px 8px; font: inherit; font-size: 13px; }
+  .filters input { flex: 1; min-width: 180px; }
+  .filters input:focus, .filters select:focus { outline: none; border-color: var(--accent); }
   table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
   th { text-align: left; color: var(--muted); font-weight: 500; border-bottom: 1px solid var(--line); padding: 6px 10px 6px 0; white-space: nowrap; }
   td { border-bottom: 1px solid var(--line); padding: 7px 10px 7px 0; vertical-align: top; }
@@ -44,6 +48,19 @@
     <button data-view="pulls" aria-pressed="false">Pulls</button>
     <button data-view="decisions" aria-pressed="false">Policy decisions</button>
   </nav>
+  <div class="filters">
+    <select id="typeFilter" title="Artifact type">
+      <option value="">all types</option>
+      <option>oci</option><option>npm</option><option>helm</option><option>pypi</option>
+      <option>gomod</option><option>crates</option><option>generic</option>
+    </select>
+    <select id="verdictFilter" title="Verdict" hidden>
+      <option value="">allow + deny</option>
+      <option value="deny">denied only</option>
+      <option value="allow">allowed only</option>
+    </select>
+    <input id="textFilter" type="search" placeholder="filter by name, client, rule, digest…">
+  </div>
   <div id="content"><p class="empty">Loading…</p></div>
 </div>
 <script>
@@ -58,18 +75,45 @@ const fmtSize = (n) => {
 const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const shortDigest = (d) => d ? '<span class="mono" title="' + esc(d) + '">' + esc(d.slice(0, 19)) + '…</span>' : '';
 
+const typeFilter = document.getElementById('typeFilter');
+const verdictFilter = document.getElementById('verdictFilter');
+const textFilter = document.getElementById('textFilter');
+
+function applyFilters(view, items) {
+  const typ = typeFilter.value;
+  if (typ) {
+    if (view === 'decisions') items = items.filter(d => d.artifact_type === typ);
+    // artifacts filter server-side; pulls have no type field
+  }
+  if (view === 'decisions' && verdictFilter.value) {
+    const wantAllow = verdictFilter.value === 'allow';
+    items = items.filter(d => !!d.allowed === wantAllow);
+  }
+  const q = textFilter.value.trim().toLowerCase();
+  if (q) {
+    items = items.filter(it => Object.values(it).some(v =>
+      (typeof v === 'string' || typeof v === 'number') && String(v).toLowerCase().includes(q)));
+  }
+  return items;
+}
+
 async function load(view) {
-  content.innerHTML = '<p class="empty">Loading…</p>';
+  verdictFilter.hidden = view !== 'decisions';
   let items;
   try {
-    const res = await fetch('/api/v1/' + view);
+    const typeQ = (view === 'artifacts' && typeFilter.value) ? '?type=' + encodeURIComponent(typeFilter.value) : '';
+    const res = await fetch('/api/v1/' + view + typeQ);
     items = (await res.json()).items || [];
   } catch (e) {
     content.innerHTML = '<p class="empty">Failed to load: ' + esc(e.message) + '</p>';
     return;
   }
+  const total = items.length;
+  items = applyFilters(view, items);
   if (!items.length) {
-    content.innerHTML = '<p class="empty">Nothing here yet — point a client at the farm and pull something.</p>';
+    content.innerHTML = total
+      ? '<p class="empty">No rows match the filter (' + total + ' hidden).</p>'
+      : '<p class="empty">Nothing here yet — point a client at the farm and pull something.</p>';
     return;
   }
   const render = {
@@ -119,6 +163,13 @@ document.querySelectorAll('nav button').forEach(btn => btn.addEventListener('cli
   document.querySelectorAll('nav button').forEach(b => b.setAttribute('aria-pressed', String(b === btn)));
   load(btn.dataset.view);
 }));
+const reload = () => {
+  const active = document.querySelector('nav button[aria-pressed="true"]');
+  if (active) load(active.dataset.view);
+};
+typeFilter.addEventListener('change', reload);
+verdictFilter.addEventListener('change', reload);
+textFilter.addEventListener('input', reload);
 load('artifacts');
 setInterval(() => {
   const active = document.querySelector('nav button[aria-pressed="true"]');

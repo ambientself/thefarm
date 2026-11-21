@@ -45,3 +45,20 @@ Fields: `at`, `allowed`, `rule_id` (empty = default applied), `reason`,
 ## Health
 
 `GET /healthz` returns `ok`.
+
+## Metrics
+
+`GET /metrics` is a Prometheus exposition endpoint (not under `/api/v1`; the
+stability contract is Prometheus's own naming rules). Notable series:
+
+| metric | labels | meaning |
+|---|---|---|
+| `thefarm_http_requests_total` | `adapter`, `method`, `code` | requests served per protocol mount |
+| `thefarm_http_request_duration_seconds` | `adapter` | request latency histogram |
+| `thefarm_pulls_total` | `cache` (`hit`/`miss`) | artifacts and blobs served |
+| `thefarm_policy_decisions_total` | `allowed`, `rule` | policy verdicts per rule |
+| `thefarm_upstream_requests_total` | `host`, `code` | upstream fetches |
+| `thefarm_upstream_errors_total` | `host` | upstream fetches with no HTTP response |
+| `thefarm_blob_store_bytes` / `_blobs` | — | tracked cache usage |
+| `thefarm_gc_evicted_blobs_total` / `_bytes_total` | — | cache eviction work |
+| `thefarm_inventory_dropped_events_total` | — | inventory events dropped under pressure |

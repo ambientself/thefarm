@@ -113,10 +113,10 @@ func newFarm(t *testing.T) *farm {
 	fakeHost := fake.srv.Listener.Addr().String()
 	services := &core.Services{
 		Store: cas.NewMem(), Meta: db, Policy: engine, Inventory: syncRecorder{db},
-		Upstreams: upstream.NewResolver(map[string]string{
+		Upstreams: upstream.NewResolver(upstream.Overrides(map[string]string{
 			"fake.crates": fake.srv.URL,
 			fakeHost:      fake.srv.URL, // the dl template points at the fake's own host
-		}, log),
+		}), log),
 		Flight: &singleflight.Group{}, Log: log, Config: config.Default(),
 	}
 	handler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{})

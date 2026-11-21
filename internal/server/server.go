@@ -9,6 +9,7 @@ import (
 
 	"github.com/ambientself/thefarm/internal/core"
 	"github.com/ambientself/thefarm/internal/kubeid"
+	"github.com/ambientself/thefarm/internal/metrics"
 	"github.com/ambientself/thefarm/internal/server/api"
 	"github.com/ambientself/thefarm/internal/ui"
 )
@@ -23,6 +24,7 @@ func New(s *core.Services, adapters []core.ProtocolAdapter, resolver kubeid.Reso
 	}
 	r.Mount("/api/v1", api.Routes(s))
 	r.Mount("/ui", ui.Handler())
+	r.Method(http.MethodGet, "/metrics", metrics.Handler())
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Write([]byte("ok"))
 	})

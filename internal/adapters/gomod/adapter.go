@@ -121,7 +121,7 @@ func (a *Adapter) mutable(w http.ResponseWriter, r *http.Request, hostkey, mod, 
 	key := fmt.Sprintf("gomod:%s:%s:%s", hostkey, what, mod)
 	upPath := "/" + mod + "/" + what
 
-	ptr, _ := a.s.Meta.GetPointer(ctx, key)
+	ptr, _ := a.s.LivePointer(ctx, key)
 	if ptr != nil && ptr.Fresh() {
 		a.serveSmall(w, r, ptr, true)
 		return
@@ -153,7 +153,7 @@ func (a *Adapter) versionFile(w http.ResponseWriter, r *http.Request, hostkey, m
 	}
 	ctx := r.Context()
 	key := fmt.Sprintf("gomod:%s:file:%s/@v/%s", hostkey, mod, file)
-	if ptr, _ := a.s.Meta.GetPointer(ctx, key); ptr != nil {
+	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
 		a.serveSmall(w, r, ptr, true)
 		return
 	}
@@ -283,7 +283,7 @@ func (a *Adapter) sumdb(w http.ResponseWriter, r *http.Request, hostkey, rest st
 	}
 	ctx := r.Context()
 	key := fmt.Sprintf("gomod:sumdb:%s:%s", dbHost, dbPath)
-	ptr, _ := a.s.Meta.GetPointer(ctx, key)
+	ptr, _ := a.s.LivePointer(ctx, key)
 	if ptr != nil && ptr.Fresh() {
 		a.serveSmall(w, r, ptr, true)
 		return

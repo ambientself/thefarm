@@ -23,10 +23,12 @@ import (
 	"github.com/opencontainers/go-digest"
 
 	"github.com/ambientself/thefarm/internal/config"
+	"github.com/ambientself/thefarm/internal/core"
 )
 
-// ErrNotFound is returned by Get for absent digests.
-var ErrNotFound = errors.New("cas: not found")
+// ErrNotFound is returned by Get for absent digests. It is core.ErrNotFound,
+// the sentinel adapters match through the Store interface.
+var ErrNotFound = core.ErrNotFound
 
 // S3Store implements core.Store on an S3 bucket.
 type S3Store struct {

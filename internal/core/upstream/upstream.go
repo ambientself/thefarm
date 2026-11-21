@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -18,29 +19,42 @@ import (
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 
+	"github.com/ambientself/thefarm/internal/config"
 	"github.com/ambientself/thefarm/internal/core"
+	"github.com/ambientself/thefarm/internal/metrics"
 )
 
 // Resolver implements core.UpstreamResolver. Host keys come straight from
-// request paths (e.g. /v2/docker.io/...); overrides map a host key to an
-// explicit base URL (used for private mirrors and for tests).
+// request paths (e.g. /v2/docker.io/...); per-host config maps a host key to
+// a base URL override (private mirrors, tests) and optional credentials
+// (Docker Hub rate limits, private registries).
 type Resolver struct {
-	overrides map[string]string
-	log       *slog.Logger
+	hosts map[string]config.UpstreamConfig
+	log   *slog.Logger
 
 	mu   sync.Mutex
 	oci  map[string]*ociUpstream
 	http map[string]*httpUpstream
 }
 
-// NewResolver builds a resolver. overrides may be nil.
-func NewResolver(overrides map[string]string, log *slog.Logger) *Resolver {
+// NewResolver builds a resolver. hosts may be nil.
+func NewResolver(hosts map[string]config.UpstreamConfig, log *slog.Logger) *Resolver {
 	return &Resolver{
-		overrides: overrides,
-		log:       log,
-		oci:       map[string]*ociUpstream{},
-		http:      map[string]*httpUpstream{},
+		hosts: hosts,
+		log:   log,
+		oci:   map[string]*ociUpstream{},
+		http:  map[string]*httpUpstream{},
 	}
+}
+
+// Overrides is a convenience (used widely in tests) building a host config
+// map out of plain base-URL overrides.
+func Overrides(m map[string]string) map[string]config.UpstreamConfig {
+	out := make(map[string]config.UpstreamConfig, len(m))
+	for k, v := range m {
+		out[k] = config.UpstreamConfig{URL: v}
+	}
+	return out
 }
 
 // Resolve returns the upstream for an artifact type and host key.
@@ -64,30 +78,33 @@ func (r *Resolver) resolveHTTP(hostKey string) (*httpUpstream, error) {
 	if u, ok := r.http[hostKey]; ok {
 		return u, nil
 	}
+	cfg := r.hosts[hostKey]
 	base := "https://" + hostKey
-	if override, ok := r.overrides[hostKey]; ok {
-		base = strings.TrimSuffix(override, "/")
+	if cfg.URL != "" {
+		base = strings.TrimSuffix(cfg.URL, "/")
 	}
-	u := &httpUpstream{hostKey: hostKey, baseURL: base, log: r.log}
+	u := &httpUpstream{hostKey: hostKey, baseURL: base, user: cfg.Username, pass: cfg.Password, log: r.log}
 	r.http[hostKey] = u
 	return u, nil
 }
 
 // httpUpstream is a plain HTTPS upstream (npm registries, Helm repos, generic
-// artifact hosts): no auth, shared retry semantics.
+// artifact hosts): optional basic auth, shared retry semantics.
 type httpUpstream struct {
-	hostKey string
-	baseURL string
-	log     *slog.Logger
+	hostKey    string
+	baseURL    string
+	user, pass string
+	log        *slog.Logger
 }
 
 // Host returns the host key clients used.
 func (u *httpUpstream) Host() string { return u.hostKey }
 
-// Fetch implements core.Upstream.
+// Fetch implements core.Upstream. Credentials are attached per request; Go's
+// http.Client drops Authorization on cross-host redirects (CDN handoffs).
 func (u *httpUpstream) Fetch(ctx context.Context, path string, opts core.FetchOptions) (*core.FetchResult, error) {
 	client := &http.Client{Transport: http.DefaultTransport}
-	return fetchWithRetry(ctx, client, u.baseURL, u.hostKey, path, opts, u.log)
+	return fetchWithRetry(ctx, client, u.baseURL, u.hostKey, path, opts, u.user, u.pass, u.log)
 }
 
 func (r *Resolver) resolveOCI(hostKey string) (*ociUpstream, error) {
@@ -96,10 +113,11 @@ func (r *Resolver) resolveOCI(hostKey string) (*ociUpstream, error) {
 	if u, ok := r.oci[hostKey]; ok {
 		return u, nil
 	}
+	cfg := r.hosts[hostKey]
 	registryHost := hostKey
 	var opts []name.Option
-	if override, ok := r.overrides[hostKey]; ok {
-		u, err := url.Parse(override)
+	if cfg.URL != "" {
+		u, err := url.Parse(cfg.URL)
 		if err != nil {
 			return nil, fmt.Errorf("upstream override for %s: %w", hostKey, err)
 		}
@@ -112,9 +130,15 @@ func (r *Resolver) resolveOCI(hostKey string) (*ociUpstream, error) {
 	if err != nil {
 		return nil, fmt.Errorf("upstream registry %s: %w", hostKey, err)
 	}
+	auth := authn.Authenticator(authn.Anonymous)
+	if cfg.Username != "" || cfg.Password != "" {
+		auth = authn.FromConfig(authn.AuthConfig{Username: cfg.Username, Password: cfg.Password})
+		r.log.Info("upstream credentials configured", "host", hostKey, "user", cfg.Username)
+	}
 	u := &ociUpstream{
 		hostKey: hostKey,
 		reg:     reg,
+		auth:    auth,
 		base:    http.DefaultTransport,
 		log:     r.log,
 		rts:     map[string]http.RoundTripper{},
@@ -129,6 +153,7 @@ func (r *Resolver) resolveOCI(hostKey string) (*ociUpstream, error) {
 type ociUpstream struct {
 	hostKey string
 	reg     name.Registry
+	auth    authn.Authenticator
 	base    http.RoundTripper
 	log     *slog.Logger
 
@@ -151,7 +176,7 @@ func (u *ociUpstream) roundTripper(ctx context.Context, repo string) (http.Round
 	u.mu.Unlock()
 
 	scope := "repository:" + repo + ":" + transport.PullScope
-	rt, err := transport.NewWithContext(ctx, u.reg, authn.Anonymous, u.base, []string{scope})
+	rt, err := transport.NewWithContext(ctx, u.reg, u.auth, u.base, []string{scope})
 	if err != nil {
 		return nil, fmt.Errorf("auth to %s for %s: %w", u.hostKey, repo, err)
 	}
@@ -171,11 +196,12 @@ func (u *ociUpstream) Fetch(ctx context.Context, path string, opts core.FetchOpt
 	}
 	client := &http.Client{Transport: rt}
 	base := u.reg.Scheme() + "://" + u.reg.RegistryStr()
-	return fetchWithRetry(ctx, client, base, u.hostKey, path, opts, u.log)
+	// The round-tripper injects the registry token; no basic auth here.
+	return fetchWithRetry(ctx, client, base, u.hostKey, path, opts, "", "", u.log)
 }
 
 // fetchWithRetry issues the request with backoff on transient failures.
-func fetchWithRetry(ctx context.Context, client *http.Client, baseURL, hostKey, path string, opts core.FetchOptions, log *slog.Logger) (*core.FetchResult, error) {
+func fetchWithRetry(ctx context.Context, client *http.Client, baseURL, hostKey, path string, opts core.FetchOptions, user, pass string, log *slog.Logger) (*core.FetchResult, error) {
 	method := opts.Method
 	if method == "" {
 		method = http.MethodGet
@@ -199,12 +225,17 @@ func fetchWithRetry(ctx context.Context, client *http.Client, baseURL, hostKey, 
 				req.Header.Add(k, v)
 			}
 		}
+		if user != "" || pass != "" {
+			req.SetBasicAuth(user, pass)
+		}
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
+			metrics.UpstreamErrors.WithLabelValues(hostKey).Inc()
 			log.Warn("upstream fetch failed", "host", hostKey, "path", path, "attempt", attempt, "err", err)
 			continue
 		}
+		metrics.UpstreamRequests.WithLabelValues(hostKey, strconv.Itoa(resp.StatusCode)).Inc()
 		if retryableStatus(resp.StatusCode) && attempt < 2 {
 			resp.Body.Close()
 			lastErr = fmt.Errorf("upstream %s returned %d", hostKey, resp.StatusCode)

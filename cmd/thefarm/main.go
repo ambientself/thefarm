@@ -26,11 +26,13 @@ import (
 	"github.com/ambientself/thefarm/internal/config"
 	"github.com/ambientself/thefarm/internal/core"
 	"github.com/ambientself/thefarm/internal/core/cas"
+	"github.com/ambientself/thefarm/internal/core/gc"
 	"github.com/ambientself/thefarm/internal/core/inventory"
 	"github.com/ambientself/thefarm/internal/core/meta"
 	"github.com/ambientself/thefarm/internal/core/policy"
 	"github.com/ambientself/thefarm/internal/core/upstream"
 	"github.com/ambientself/thefarm/internal/kubeid"
+	"github.com/ambientself/thefarm/internal/metrics"
 	"github.com/ambientself/thefarm/internal/server"
 )
 
@@ -103,6 +105,11 @@ func run(log *slog.Logger, configPath, listenOverride, policyOverride string) er
 
 	recorder := inventory.New(db, log)
 	defer recorder.Close()
+
+	metrics.RegisterStoreGauges(db)
+	if cfg.GC.MaxBytes > 0 {
+		go gc.New(store, db, log, int64(cfg.GC.MaxBytes), cfg.GC.Interval, cfg.GC.MinAge).Run(ctx)
+	}
 
 	services := &core.Services{
 		Store:     store,

@@ -173,7 +173,7 @@ func newFarm(t *testing.T) *farm {
 		Meta:      db,
 		Policy:    engine,
 		Inventory: syncRecorder{db},
-		Upstreams: upstream.NewResolver(map[string]string{"fake.test": fake.srv.URL}, log),
+		Upstreams: upstream.NewResolver(upstream.Overrides(map[string]string{"fake.test": fake.srv.URL}), log),
 		Flight:    &singleflight.Group{},
 		Log:       log,
 		Config:    config.Default(),

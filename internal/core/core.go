@@ -5,6 +5,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -18,6 +19,9 @@ import (
 	"github.com/ambientself/thefarm/internal/config"
 	"github.com/ambientself/thefarm/internal/core/meta"
 )
+
+// ErrNotFound is returned by Store.Get for digests not in the store.
+var ErrNotFound = errors.New("cas: not found")
 
 // Store is the content-addressed blob store. Keys are digests.
 type Store interface {
@@ -134,6 +138,30 @@ type Services struct {
 	Flight    *singleflight.Group
 	Log       *slog.Logger
 	Config    *config.Config
+}
+
+// LivePointer returns the pointer for key only when its blob is still present
+// in the CAS. A dangling pointer — the store lost state (a dev emulator
+// restart) or GC evicted the blob — is deleted and nil is returned, so the
+// caller takes its cold path with no stale conditional headers.
+func (s *Services) LivePointer(ctx context.Context, key string) (*meta.Pointer, error) {
+	ptr, err := s.Meta.GetPointer(ctx, key)
+	if err != nil || ptr == nil {
+		return ptr, err
+	}
+	has, err := s.Store.Has(ctx, digest.Digest(ptr.BlobDigest))
+	if err != nil {
+		// Can't tell; let the caller try to serve and surface the store error.
+		return ptr, nil
+	}
+	if !has {
+		s.Log.Warn("cached blob missing from store; refetching", "key", key, "digest", ptr.BlobDigest)
+		if derr := s.Meta.DeletePointer(ctx, key); derr != nil {
+			s.Log.Warn("delete dangling pointer failed", "key", key, "err", derr)
+		}
+		return nil, nil
+	}
+	return ptr, nil
 }
 
 // BaseURL returns the externally reachable base URL used when rewriting index

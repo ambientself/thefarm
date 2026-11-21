@@ -153,10 +153,10 @@ func newFarm(t *testing.T) *farm {
 	host := fake.srv.Listener.Addr().String()
 	services := &core.Services{
 		Store: store, Meta: db, Policy: engine, Inventory: syncRecorder{db},
-		Upstreams: upstream.NewResolver(map[string]string{
+		Upstreams: upstream.NewResolver(upstream.Overrides(map[string]string{
 			"fake.npm": fake.srv.URL,
 			host:       fake.srv.URL, // tarball URLs carry the fake's own host
-		}, log),
+		}), log),
 		Flight: &singleflight.Group{}, Log: log, Config: config.Default(),
 	}
 	handler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{})

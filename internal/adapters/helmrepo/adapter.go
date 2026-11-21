@@ -97,7 +97,7 @@ func (a *Adapter) index(w http.ResponseWriter, r *http.Request, hostkey, sub str
 	}
 
 	key := fmt.Sprintf("helm:%s:index:%s", hostkey, sub)
-	ptr, err := a.s.Meta.GetPointer(ctx, key)
+	ptr, err := a.s.LivePointer(ctx, key)
 	if err != nil {
 		a.internalError(w, "pointer lookup", err)
 		return
@@ -250,7 +250,7 @@ func (a *Adapter) chart(w http.ResponseWriter, r *http.Request, hostkey, sub str
 	}
 
 	key := fmt.Sprintf("helm:%s:chart:%s", hostkey, sub)
-	if ptr, _ := a.s.Meta.GetPointer(ctx, key); ptr != nil {
+	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
 		a.serveChart(w, r, ptr, true)
 		return
 	}

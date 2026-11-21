@@ -138,7 +138,7 @@ func (a *Adapter) packument(w http.ResponseWriter, r *http.Request, hostkey, nam
 	}
 	key := packumentKey(hostkey, name, profile)
 
-	ptr, err := a.s.Meta.GetPointer(ctx, key)
+	ptr, err := a.s.LivePointer(ctx, key)
 	if err != nil {
 		a.internalError(w, "pointer lookup", err)
 		return
@@ -294,7 +294,7 @@ func (a *Adapter) tarball(w http.ResponseWriter, r *http.Request, hostkey, name,
 	}
 
 	key := fmt.Sprintf("npm:%s:tarball:%s:%s", hostkey, name, file)
-	if ptr, _ := a.s.Meta.GetPointer(ctx, key); ptr != nil {
+	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
 		a.serveTarball(w, r, ptr, true)
 		return
 	}

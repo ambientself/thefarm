@@ -153,7 +153,7 @@ func (a *Adapter) manifestByTag(w http.ResponseWriter, r *http.Request, hostkey,
 	}
 	key := fmt.Sprintf("oci:%s:%s:tag:%s:%s", hostkey, name, tag, acceptProfile(r.Header.Values("Accept")))
 
-	ptr, err := a.s.Meta.GetPointer(ctx, key)
+	ptr, err := a.s.LivePointer(ctx, key)
 	if err != nil {
 		a.internalError(w, "pointer lookup", err)
 		return

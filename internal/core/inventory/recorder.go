@@ -13,6 +13,7 @@ import (
 
 	"github.com/ambientself/thefarm/internal/core"
 	"github.com/ambientself/thefarm/internal/core/meta"
+	"github.com/ambientself/thefarm/internal/metrics"
 )
 
 const (
@@ -43,6 +44,11 @@ func (r *Recorder) RecordPull(ev core.PullEvent) {
 	if ev.At.IsZero() {
 		ev.At = time.Now()
 	}
+	if ev.CacheHit {
+		metrics.Pulls.WithLabelValues("hit").Inc()
+	} else {
+		metrics.Pulls.WithLabelValues("miss").Inc()
+	}
 	r.enqueue(ev)
 }
 
@@ -51,6 +57,11 @@ func (r *Recorder) RecordDecision(ev core.DecisionEvent) {
 	if ev.At.IsZero() {
 		ev.At = time.Now()
 	}
+	allowed := "false"
+	if ev.Result.Allow {
+		allowed = "true"
+	}
+	metrics.Decisions.WithLabelValues(allowed, ev.Result.RuleID).Inc()
 	r.enqueue(ev)
 }
 
@@ -58,6 +69,7 @@ func (r *Recorder) enqueue(ev any) {
 	select {
 	case r.ch <- ev:
 	default:
+		metrics.InventoryDropped.Inc()
 		if n := r.dropped.Add(1); n%1000 == 1 {
 			r.log.Warn("inventory buffer full, dropping events", "dropped_total", n)
 		}

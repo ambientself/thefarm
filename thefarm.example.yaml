@@ -24,6 +24,21 @@ s3:
   use_path_style: true   # required by local emulators
   create_bucket: true    # create the bucket at startup (dev convenience)
 
-# Upstream base-URL overrides, e.g. for a private mirror:
+# Per-upstream overrides and credentials. A bare string is a base-URL
+# override; a mapping adds credentials (username/password are ${ENV}-expanded,
+# so secrets stay out of the file). Docker Hub credentials raise the anonymous
+# rate limit; the same form works for any private registry or repo host.
 # upstreams:
 #   my-registry.corp: https://registry.internal.corp
+#   docker.io:
+#     username: myuser
+#     password: ${DOCKERHUB_TOKEN}
+
+# Cache size cap: when tracked blobs exceed max_bytes, the least-recently-
+# accessed are evicted (from S3 and metadata). Inventory and pull history are
+# never evicted; an evicted artifact is transparently refetched on its next
+# pull. Omit max_bytes (or set 0) to disable GC.
+# gc:
+#   max_bytes: 50GiB
+#   interval: 15m   # sweep cadence
+#   min_age: 5m     # never evict blobs accessed this recently
