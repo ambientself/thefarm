@@ -16,6 +16,8 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/ambientself/thefarm/internal/adapters/crates"
+	"github.com/ambientself/thefarm/internal/adapters/generic"
 	"github.com/ambientself/thefarm/internal/adapters/gomod"
 	"github.com/ambientself/thefarm/internal/adapters/helmrepo"
 	"github.com/ambientself/thefarm/internal/adapters/npm"
@@ -110,7 +112,9 @@ func run(log *slog.Logger, configPath, listenOverride, policyOverride string) er
 		Log:       log,
 		Config:    cfg,
 	}
-	adapters := []core.ProtocolAdapter{oci.New(), npm.New(), helmrepo.New(), pypi.New(), gomod.New()}
+	adapters := []core.ProtocolAdapter{
+		oci.New(), npm.New(), helmrepo.New(), pypi.New(), gomod.New(), crates.New(), generic.New(),
+	}
 	handler := server.New(services, adapters, kubeid.Noop{})
 
 	// SIGHUP reloads policy; a bad file keeps the previous rules.

@@ -24,6 +24,8 @@ npm install --registry=http://farm:5050/npm/registry.npmjs.org
 helm repo add jetstack http://farm:5050/helm/charts.jetstack.io
 pip install --index-url http://farm:5050/pypi/pypi.org/simple
 GOPROXY=http://farm:5050/gomod/proxy.golang.org go mod download
+cargo fetch   # index = "sparse+http://farm:5050/crates/index.crates.io/"
+curl -LO http://farm:5050/generic/github.com/cli/cli/releases/download/v2.63.2/gh_2.63.2_linux_amd64.tar.gz
 ```
 
 ## Status
@@ -46,6 +48,14 @@ Working end to end today:
   cached forever, `@v/list`/`@latest` on the tag TTL, and the `/sumdb`
   passthrough so `GOSUMDB=sum.golang.org` verification keeps working through
   the farm.
+- **Cargo/crates** (M4): the sparse registry protocol with `config.json`'s
+  `dl` template rewritten to the farm (downloads can't bypass the cache),
+  crates verified against the index `cksum`, client-side ETag revalidation
+  on index files.
+- **Generic HTTP** (M4): `/generic/<host>/<path>` — URL-keyed caching for
+  release binaries, tarballs, apt indexes; redirect chains (signed CDN URLs)
+  followed server-side and never cached as keys; TTL + ETag/Last-Modified
+  revalidation with stale-if-upstream-down.
 
 Plus policy enforcement, the inventory API, and the UI across all of them.
 See the roadmap at the bottom.
@@ -143,7 +153,7 @@ serve path.
 
 - ~~**M2** npm + classic Helm repos~~ ✓
 - ~~**M3** PyPI + Go module proxy~~ ✓
-- **M4** crates.io sparse index + generic HTTP(S) artifacts (GitHub releases, apt)
+- ~~**M4** crates.io sparse index + generic HTTP(S) artifacts~~ ✓
 - **M5** in-cluster: Helm chart, TLS + containerd mirror config, client pod/namespace identity
 - **M6** cache GC, Prometheus metrics, upstream credentials, UI filters
 - Later: vulnerability scanning over the inventory, air-gap export/import, MCP server over the API
