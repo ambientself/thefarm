@@ -1,0 +1,330 @@
+package npm
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha512"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"golang.org/x/sync/singleflight"
+
+	"github.com/ambientself/thefarm/internal/config"
+	"github.com/ambientself/thefarm/internal/core"
+	"github.com/ambientself/thefarm/internal/core/cas"
+	"github.com/ambientself/thefarm/internal/core/meta"
+	"github.com/ambientself/thefarm/internal/core/policy"
+	"github.com/ambientself/thefarm/internal/core/upstream"
+	"github.com/ambientself/thefarm/internal/kubeid"
+	"github.com/ambientself/thefarm/internal/server"
+)
+
+type fakeNpm struct {
+	srv           *httptest.Server
+	tarball       []byte
+	integrity     string
+	packumentGets atomic.Int64
+	tarballGets   atomic.Int64
+	corrupt       atomic.Bool
+}
+
+func newFakeNpm(t *testing.T) *fakeNpm {
+	t.Helper()
+	f := &fakeNpm{tarball: []byte("left-pad tarball bytes, pretend gzip")}
+	sum := sha512.Sum512(f.tarball)
+	f.integrity = "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
+
+	mux := http.NewServeMux()
+	packument := func(name string) map[string]any {
+		return map[string]any{
+			"name":     name,
+			"dist-tags": map[string]string{"latest": "1.3.0"},
+			"versions": map[string]any{
+				"1.3.0": map[string]any{
+					"name": name, "version": "1.3.0",
+					"dist": map[string]any{
+						"tarball":   f.srv.URL + "/" + name + "/-/" + tarName(name) + "-1.3.0.tgz",
+						"integrity": f.integrity,
+					},
+				},
+			},
+		}
+	}
+	serve := func(w http.ResponseWriter, name string) {
+		f.packumentGets.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"v1"`)
+		json.NewEncoder(w).Encode(packument(name))
+	}
+	mux.HandleFunc("/left-pad", func(w http.ResponseWriter, r *http.Request) { serve(w, "left-pad") })
+	mux.HandleFunc("/left-pad/-/left-pad-1.3.0.tgz", func(w http.ResponseWriter, r *http.Request) {
+		f.tarballGets.Add(1)
+		body := f.tarball
+		if f.corrupt.Load() {
+			body = []byte("corrupted bytes that do not match integrity")
+		}
+		w.Write(body)
+	})
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		// Scoped packument arrives URL-encoded: /@acme%2Fpkg
+		if r.URL.EscapedPath() == "/@acme%2Fpkg" || r.URL.Path == "/@acme/pkg" {
+			serve(w, "@acme/pkg")
+			return
+		}
+		if r.URL.Path == "/@acme/pkg/-/pkg-1.3.0.tgz" {
+			f.tarballGets.Add(1)
+			w.Write(f.tarball)
+			return
+		}
+		http.NotFound(w, r)
+	})
+	f.srv = httptest.NewServer(mux)
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func tarName(name string) string {
+	if i := strings.LastIndex(name, "/"); i >= 0 {
+		return name[i+1:]
+	}
+	return name
+}
+
+type syncRecorder struct{ db *meta.DB }
+
+func (s syncRecorder) RecordPull(ev core.PullEvent) {
+	s.db.InsertEvents(context.Background(), []meta.PullRow{{
+		At: 1, VersionID: ev.VersionID, BlobDigest: ev.BlobDigest, CacheHit: ev.CacheHit,
+	}}, nil)
+}
+
+func (s syncRecorder) RecordDecision(ev core.DecisionEvent) {
+	s.db.InsertEvents(context.Background(), nil, []meta.DecisionRow{{
+		At: 1, Allowed: ev.Result.Allow, RuleID: ev.Result.RuleID,
+		ArtifactType: ev.Request.ArtifactType, Upstream: ev.Request.Upstream,
+		Name: ev.Request.Name, Version: ev.Request.Version,
+	}})
+}
+
+const testPolicy = `
+version: 1
+default: allow
+rules:
+  - id: kill-bad-lodash
+    action: deny
+    reason: "CVE"
+    match: { type: npm, name: lodash, version: "semver:<4.17.21" }
+`
+
+type farm struct {
+	srv   *httptest.Server
+	db    *meta.DB
+	store *cas.MemStore
+	fake  *fakeNpm
+}
+
+func newFarm(t *testing.T) *farm {
+	t.Helper()
+	fake := newFakeNpm(t)
+	dir := t.TempDir()
+	db, err := meta.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	policyPath := filepath.Join(dir, "policy.yaml")
+	os.WriteFile(policyPath, []byte(testPolicy), 0o644)
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	engine, err := policy.New(policyPath, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := cas.NewMem()
+	host := fake.srv.Listener.Addr().String()
+	services := &core.Services{
+		Store: store, Meta: db, Policy: engine, Inventory: syncRecorder{db},
+		Upstreams: upstream.NewResolver(map[string]string{
+			"fake.npm": fake.srv.URL,
+			host:       fake.srv.URL, // tarball URLs carry the fake's own host
+		}, log),
+		Flight: &singleflight.Group{}, Log: log, Config: config.Default(),
+	}
+	handler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{})
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return &farm{srv: srv, db: db, store: store, fake: fake}
+}
+
+func get(t *testing.T, url string, header map[string]string) (*http.Response, []byte) {
+	t.Helper()
+	req, _ := http.NewRequest(http.MethodGet, url, nil)
+	for k, v := range header {
+		req.Header.Set(k, v)
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(res.Body)
+	res.Body.Close()
+	return res, body
+}
+
+func TestPackumentRewrite(t *testing.T) {
+	f := newFarm(t)
+	res, body := get(t, f.srv.URL+"/npm/fake.npm/left-pad", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("status %d: %s", res.StatusCode, body)
+	}
+	var doc struct {
+		Versions map[string]struct {
+			Dist struct{ Tarball string } `json:"dist"`
+		} `json:"versions"`
+	}
+	if err := json.Unmarshal(body, &doc); err != nil {
+		t.Fatal(err)
+	}
+	want := f.srv.URL + "/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz"
+	if got := doc.Versions["1.3.0"].Dist.Tarball; got != want {
+		t.Fatalf("tarball URL = %q, want %q", got, want)
+	}
+}
+
+func TestTarballIntegrityAndCache(t *testing.T) {
+	f := newFarm(t)
+	// npm's order: packument first, then tarball.
+	get(t, f.srv.URL+"/npm/fake.npm/left-pad", nil)
+	res, body := get(t, f.srv.URL+"/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz", nil)
+	if res.StatusCode != http.StatusOK || !bytes.Equal(body, f.fake.tarball) {
+		t.Fatalf("tarball status %d, %d bytes", res.StatusCode, len(body))
+	}
+	cold := f.fake.tarballGets.Load()
+
+	// Warm: served from cache.
+	res, body = get(t, f.srv.URL+"/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz", nil)
+	if res.StatusCode != http.StatusOK || !bytes.Equal(body, f.fake.tarball) {
+		t.Fatalf("warm tarball status %d", res.StatusCode)
+	}
+	if f.fake.tarballGets.Load() != cold {
+		t.Fatal("warm tarball hit upstream")
+	}
+
+	// Inventory has the version row.
+	versions, _ := f.db.ListVersions(context.Background(), "npm", 10)
+	found := false
+	for _, v := range versions {
+		if v.Name == "left-pad" && v.Version == "1.3.0" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("left-pad@1.3.0 missing from inventory: %+v", versions)
+	}
+}
+
+func TestCorruptTarballNotCached(t *testing.T) {
+	f := newFarm(t)
+	get(t, f.srv.URL+"/npm/fake.npm/left-pad", nil)
+	f.fake.corrupt.Store(true)
+	get(t, f.srv.URL+"/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz", nil)
+	first := f.fake.tarballGets.Load()
+
+	// Mismatch must not be committed: the next request hits upstream again.
+	f.fake.corrupt.Store(false)
+	res, body := get(t, f.srv.URL+"/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz", nil)
+	if res.StatusCode != http.StatusOK || !bytes.Equal(body, f.fake.tarball) {
+		t.Fatalf("recovery fetch failed: %d", res.StatusCode)
+	}
+	if f.fake.tarballGets.Load() != first+1 {
+		t.Fatal("corrupted tarball appears to have been cached")
+	}
+}
+
+func TestScopedPackage(t *testing.T) {
+	f := newFarm(t)
+	res, body := get(t, f.srv.URL+"/npm/fake.npm/@acme%2Fpkg", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("scoped packument status %d: %s", res.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "/npm/fake.npm/@acme/pkg/-/pkg-1.3.0.tgz") {
+		t.Fatalf("scoped tarball URL not rewritten: %s", body)
+	}
+	res, body = get(t, f.srv.URL+"/npm/fake.npm/@acme/pkg/-/pkg-1.3.0.tgz", nil)
+	if res.StatusCode != http.StatusOK || !bytes.Equal(body, f.fake.tarball) {
+		t.Fatalf("scoped tarball status %d", res.StatusCode)
+	}
+}
+
+func TestPolicySemverDeny(t *testing.T) {
+	f := newFarm(t)
+	res, body := get(t, f.srv.URL+"/npm/fake.npm/lodash/-/lodash-4.17.20.tgz", nil)
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("status %d, want 403: %s", res.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "kill-bad-lodash") {
+		t.Fatalf("deny should name the rule: %s", body)
+	}
+	// The fixed version's *tarball* passes policy (name-level packument fetch
+	// decides availability; this exercises version matching only).
+	res, _ = get(t, f.srv.URL+"/npm/fake.npm/lodash/-/lodash-4.17.21.tgz", nil)
+	if res.StatusCode == http.StatusForbidden {
+		t.Fatal("4.17.21 should not be denied")
+	}
+}
+
+func TestMetaEndpointsAndPublish(t *testing.T) {
+	f := newFarm(t)
+	res, _ := get(t, f.srv.URL+"/npm/fake.npm/-/npm/v1/security/advisories/bulk", nil)
+	if res.StatusCode != http.StatusNotFound {
+		t.Fatalf("audit endpoint status %d, want 404", res.StatusCode)
+	}
+	req, _ := http.NewRequest(http.MethodPut, f.srv.URL+"/npm/fake.npm/left-pad", strings.NewReader("{}"))
+	res2, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res2.Body.Close()
+	if res2.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("publish status %d, want 405", res2.StatusCode)
+	}
+}
+
+func TestVersionFromFile(t *testing.T) {
+	cases := []struct{ name, file, want string }{
+		{"left-pad", "left-pad-1.3.0.tgz", "1.3.0"},
+		{"@acme/pkg", "pkg-2.0.0-beta.1.tgz", "2.0.0-beta.1"},
+		{"weird", "other-1.0.0.tgz", ""},
+	}
+	for _, tc := range cases {
+		if got := versionFromFile(tc.name, tc.file); got != tc.want {
+			t.Errorf("versionFromFile(%q,%q) = %q, want %q", tc.name, tc.file, got, tc.want)
+		}
+	}
+}
+
+func TestDigestFromIntegrity(t *testing.T) {
+	content := []byte("hello")
+	sum := sha512.Sum512(content)
+	sri := "sha512-" + base64.StdEncoding.EncodeToString(sum[:])
+	d := digestFromIntegrity(sri)
+	if d == "" {
+		t.Fatal("no digest from valid sri")
+	}
+	if d.Algorithm().String() != "sha512" {
+		t.Fatalf("algorithm %s", d.Algorithm())
+	}
+	if digestFromIntegrity("sha1-AAAA") != "" {
+		t.Fatal("sha1 must not produce a digest")
+	}
+	_ = fmt.Sprintf("%s", d)
+}

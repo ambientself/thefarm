@@ -27,9 +27,14 @@ func (m *MemStore) Put(_ context.Context, r io.Reader, expected digest.Digest) (
 	if err != nil {
 		return "", 0, err
 	}
-	d := digest.FromBytes(b)
-	if expected != "" && d != expected {
-		return "", 0, fmt.Errorf("cas: digest mismatch: got %s, want %s", d, expected)
+	var d digest.Digest
+	if expected != "" {
+		d = expected.Algorithm().FromBytes(b)
+		if d != expected {
+			return "", 0, fmt.Errorf("cas: digest mismatch: got %s, want %s", d, expected)
+		}
+	} else {
+		d = digest.FromBytes(b)
 	}
 	m.mu.Lock()
 	m.blobs[d] = b

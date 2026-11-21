@@ -28,8 +28,9 @@ type Resolver struct {
 	overrides map[string]string
 	log       *slog.Logger
 
-	mu  sync.Mutex
-	oci map[string]*ociUpstream
+	mu   sync.Mutex
+	oci  map[string]*ociUpstream
+	http map[string]*httpUpstream
 }
 
 // NewResolver builds a resolver. overrides may be nil.
@@ -38,6 +39,7 @@ func NewResolver(overrides map[string]string, log *slog.Logger) *Resolver {
 		overrides: overrides,
 		log:       log,
 		oci:       map[string]*ociUpstream{},
+		http:      map[string]*httpUpstream{},
 	}
 }
 
@@ -49,9 +51,43 @@ func (r *Resolver) Resolve(artifactType, hostKey string) (core.Upstream, error) 
 	switch artifactType {
 	case "oci":
 		return r.resolveOCI(hostKey)
+	case "npm", "helm", "generic":
+		return r.resolveHTTP(hostKey)
 	default:
 		return nil, fmt.Errorf("artifact type %q not yet supported", artifactType)
 	}
+}
+
+func (r *Resolver) resolveHTTP(hostKey string) (*httpUpstream, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if u, ok := r.http[hostKey]; ok {
+		return u, nil
+	}
+	base := "https://" + hostKey
+	if override, ok := r.overrides[hostKey]; ok {
+		base = strings.TrimSuffix(override, "/")
+	}
+	u := &httpUpstream{hostKey: hostKey, baseURL: base, log: r.log}
+	r.http[hostKey] = u
+	return u, nil
+}
+
+// httpUpstream is a plain HTTPS upstream (npm registries, Helm repos, generic
+// artifact hosts): no auth, shared retry semantics.
+type httpUpstream struct {
+	hostKey string
+	baseURL string
+	log     *slog.Logger
+}
+
+// Host returns the host key clients used.
+func (u *httpUpstream) Host() string { return u.hostKey }
+
+// Fetch implements core.Upstream.
+func (u *httpUpstream) Fetch(ctx context.Context, path string, opts core.FetchOptions) (*core.FetchResult, error) {
+	client := &http.Client{Transport: http.DefaultTransport}
+	return fetchWithRetry(ctx, client, u.baseURL, u.hostKey, path, opts, u.log)
 }
 
 func (r *Resolver) resolveOCI(hostKey string) (*ociUpstream, error) {
@@ -133,13 +169,18 @@ func (u *ociUpstream) Fetch(ctx context.Context, path string, opts core.FetchOpt
 	if err != nil {
 		return nil, err
 	}
+	client := &http.Client{Transport: rt}
+	base := u.reg.Scheme() + "://" + u.reg.RegistryStr()
+	return fetchWithRetry(ctx, client, base, u.hostKey, path, opts, u.log)
+}
+
+// fetchWithRetry issues the request with backoff on transient failures.
+func fetchWithRetry(ctx context.Context, client *http.Client, baseURL, hostKey, path string, opts core.FetchOptions, log *slog.Logger) (*core.FetchResult, error) {
 	method := opts.Method
 	if method == "" {
 		method = http.MethodGet
 	}
-	fullURL := u.reg.Scheme() + "://" + u.reg.RegistryStr() + path
-	client := &http.Client{Transport: rt, Timeout: 0}
-
+	fullURL := baseURL + path
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
 		if attempt > 0 {
@@ -161,17 +202,17 @@ func (u *ociUpstream) Fetch(ctx context.Context, path string, opts core.FetchOpt
 		resp, err := client.Do(req)
 		if err != nil {
 			lastErr = err
-			u.log.Warn("upstream fetch failed", "host", u.hostKey, "path", path, "attempt", attempt, "err", err)
+			log.Warn("upstream fetch failed", "host", hostKey, "path", path, "attempt", attempt, "err", err)
 			continue
 		}
 		if retryableStatus(resp.StatusCode) && attempt < 2 {
 			resp.Body.Close()
-			lastErr = fmt.Errorf("upstream %s returned %d", u.hostKey, resp.StatusCode)
+			lastErr = fmt.Errorf("upstream %s returned %d", hostKey, resp.StatusCode)
 			continue
 		}
 		return &core.FetchResult{Status: resp.StatusCode, Header: resp.Header, Body: resp.Body}, nil
 	}
-	return nil, fmt.Errorf("upstream %s%s: %w", u.hostKey, path, lastErr)
+	return nil, fmt.Errorf("upstream %s%s: %w", hostKey, path, lastErr)
 }
 
 func retryableStatus(code int) bool {

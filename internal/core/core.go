@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -133,6 +134,21 @@ type Services struct {
 	Flight    *singleflight.Group
 	Log       *slog.Logger
 	Config    *config.Config
+}
+
+// BaseURL returns the externally reachable base URL used when rewriting index
+// documents (npm packuments, helm indexes): the configured external_url when
+// set, else derived from the incoming request. Rewrites always happen at
+// serve time from stored originals, so a changed base never poisons the cache.
+func (s *Services) BaseURL(r *http.Request) string {
+	if s.Config.ExternalURL != "" {
+		return strings.TrimSuffix(s.Config.ExternalURL, "/")
+	}
+	scheme := "http"
+	if r.TLS != nil {
+		scheme = "https"
+	}
+	return scheme + "://" + r.Host
 }
 
 type ctxKey int

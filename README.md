@@ -20,17 +20,27 @@ Clients need no SDK: they speak their native protocols, pointed at the farm.
 ```
 docker pull  farm:5050/docker.io/library/alpine:3.20     # OCI Distribution API
 helm pull    oci://farm:5050/ghcr.io/org/chart           # OCI charts work too
-npm install --registry=http://farm:5050/npm/registry.npmjs.org   # (M2)
+npm install --registry=http://farm:5050/npm/registry.npmjs.org
+helm repo add jetstack http://farm:5050/helm/charts.jetstack.io
 pip install --index-url http://farm:5050/pypi/pypi.org/simple    # (M3)
 GOPROXY=http://farm:5050/gomod go mod download                   # (M3)
 ```
 
 ## Status
 
-Milestone 1: the OCI pull-through slice is working end to end — manifests and
-blobs with upstream token auth (Docker Hub, ghcr.io, ...), tag TTL + conditional
-revalidation, digest-verified streaming into S3, Range/HEAD support, policy
-enforcement, inventory API, and the UI. See the roadmap at the bottom.
+Working end to end today:
+
+- **OCI** (M1): manifests and blobs with upstream token auth (Docker Hub,
+  ghcr.io, ...), tag TTL + conditional revalidation, digest-verified streaming
+  into S3, Range/HEAD support.
+- **npm** (M2): packuments (full + abbreviated) with tarball URLs rewritten to
+  the farm at serve time, tarballs verified against their SRI integrity before
+  caching, scoped packages, semver policy rules in npm's own error output.
+- **Classic Helm repos** (M2): index.yaml with chart URLs rewritten (absolute,
+  relative, and cross-host), charts cached by digest.
+
+Plus policy enforcement, the inventory API, and the UI across all of them.
+See the roadmap at the bottom.
 
 ## Quickstart (local)
 
@@ -65,6 +75,8 @@ Pull something through it:
 crane pull localhost:5050/docker.io/library/alpine:3.20 alpine.tar
 crane pull localhost:5050/ghcr.io/fluxcd/flux-cli:v2.3.0 flux.tar
 crane pull localhost:5050/docker.io/library/nginx:latest x.tar   # 403: policy rule block-floating-latest
+npm install left-pad --registry=http://localhost:5050/npm/registry.npmjs.org
+helm repo add jetstack http://localhost:5050/helm/charts.jetstack.io && helm pull jetstack/cert-manager
 curl -s localhost:5050/api/v1/artifacts | jq                     # the inventory
 open http://localhost:5050/ui
 ```
@@ -119,7 +131,7 @@ serve path.
 
 ## Roadmap
 
-- **M2** npm + classic Helm repos (index rewriting, integrity verification)
+- ~~**M2** npm + classic Helm repos~~ ✓
 - **M3** PyPI (PEP 503/691/658) + Go module proxy (incl. sumdb passthrough)
 - **M4** crates.io sparse index + generic HTTP(S) artifacts (GitHub releases, apt)
 - **M5** in-cluster: Helm chart, TLS + containerd mirror config, client pod/namespace identity
