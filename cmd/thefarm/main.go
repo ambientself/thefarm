@@ -36,7 +36,9 @@ import (
 
 func main() {
 	args := os.Args[1:]
-	if len(args) > 0 && args[0] == "serve" {
+	// Tolerate the subcommand arriving twice (image ENTRYPOINT already says
+	// "serve" and deployment args may repeat it).
+	for len(args) > 0 && args[0] == "serve" {
 		args = args[1:]
 	}
 	fs := flag.NewFlagSet("thefarm", flag.ExitOnError)
@@ -115,7 +117,7 @@ func run(log *slog.Logger, configPath, listenOverride, policyOverride string) er
 	adapters := []core.ProtocolAdapter{
 		oci.New(), npm.New(), helmrepo.New(), pypi.New(), gomod.New(), crates.New(), generic.New(),
 	}
-	handler := server.New(services, adapters, kubeid.Noop{})
+	handler := server.New(services, adapters, kubeid.New(ctx, log))
 
 	// SIGHUP reloads policy; a bad file keeps the previous rules.
 	hup := make(chan os.Signal, 1)
@@ -135,8 +137,13 @@ func run(log *slog.Logger, configPath, listenOverride, policyOverride string) er
 	}
 	errCh := make(chan error, 1)
 	go func() {
-		log.Info("thefarm listening", "addr", cfg.Listen, "bucket", cfg.S3.Bucket, "policy", cfg.PolicyPath)
-		errCh <- srv.ListenAndServe()
+		log.Info("thefarm listening", "addr", cfg.Listen, "bucket", cfg.S3.Bucket,
+			"policy", cfg.PolicyPath, "tls", cfg.TLS.Enabled())
+		if cfg.TLS.Enabled() {
+			errCh <- srv.ListenAndServeTLS(cfg.TLS.CertFile, cfg.TLS.KeyFile)
+		} else {
+			errCh <- srv.ListenAndServe()
+		}
 	}()
 
 	select {

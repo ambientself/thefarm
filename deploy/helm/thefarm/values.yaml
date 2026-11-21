@@ -1,0 +1,79 @@
+image:
+  repository: thefarm
+  tag: dev
+  pullPolicy: IfNotPresent
+
+# Listen address inside the pod.
+listen: ":5050"
+
+# Base URL clients reach the farm at, used when rewriting index documents
+# (npm packuments, helm indexes, crates config.json). Empty: derived from each
+# request's Host header, which is correct when clients use one stable name.
+externalUrl: ""
+
+# Freshness window for mutable references (image tags, package indexes).
+tagTtl: 5m
+
+s3:
+  bucket: thefarm
+  region: us-east-1
+  # S3 endpoint override. Empty uses the AWS default chain (real S3 / IRSA).
+  # Point it at an in-cluster MinIO/Floci for self-contained installs.
+  endpoint: ""
+  usePathStyle: true
+  createBucket: true
+  # Name of an existing Secret with AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY
+  # keys. Leave empty for IRSA / instance roles.
+  existingSecret: ""
+  # Dev-only: export dummy static credentials (for emulators that accept any
+  # signature). Never enable against real S3.
+  dummyCredentials: false
+
+# Policy file contents (hot-reloadable by SIGHUP after a configmap update
+# propagates; a bad policy keeps the previous rules).
+policy: |
+  version: 1
+  default: allow
+  rules:
+    - id: block-floating-latest
+      action: deny
+      reason: "Pin image tags; ':latest' is not reproducible"
+      match: { type: oci, version: latest }
+
+tls:
+  # Serve HTTPS. Requires a kubernetes.io/tls Secret: either point secretName
+  # at one you manage, or enable certManager to issue a self-signed one.
+  enabled: false
+  secretName: ""
+  certManager:
+    enabled: false
+    # Existing issuer to use; empty creates a namespace-local self-signed
+    # Issuer. Example: {name: my-ca, kind: ClusterIssuer}
+    issuerRef: {}
+
+service:
+  # NodePort lets node-level containerd reach the farm for image pulls
+  # (containerd runs outside the cluster network namespace on some setups;
+  # on kind/kubeadm nodes ClusterIPs are reachable and ClusterIP is fine).
+  type: ClusterIP
+  port: 5050
+  nodePort: null
+
+persistence:
+  # PVC for the SQLite metadata database (content lives in S3).
+  size: 1Gi
+  storageClass: ""
+
+rbac:
+  # ClusterRole to watch pods, mapping client IPs to pod/namespace identity
+  # in the inventory. Without it the farm still works, identities are IP-only.
+  create: true
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

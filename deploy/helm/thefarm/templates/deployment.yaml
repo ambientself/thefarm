@@ -1,0 +1,95 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "thefarm.fullname" . }}
+  labels:
+    {{- include "thefarm.labels" . | nindent 4 }}
+spec:
+  # SQLite metadata on a RWO volume: one replica.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "thefarm.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "thefarm.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+    spec:
+      serviceAccountName: {{ include "thefarm.fullname" . }}
+      containers:
+        - name: thefarm
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["serve", "--config", "/etc/thefarm/thefarm.yaml"]
+          ports:
+            - name: farm
+              containerPort: {{ (splitList ":" .Values.listen) | last | int }}
+          env:
+            - name: AWS_REGION
+              value: {{ .Values.s3.region | quote }}
+            {{- if .Values.s3.dummyCredentials }}
+            - name: AWS_ACCESS_KEY_ID
+              value: "thefarm-dev"
+            - name: AWS_SECRET_ACCESS_KEY
+              value: "thefarm-dev"
+            {{- end }}
+          {{- if .Values.s3.existingSecret }}
+          envFrom:
+            - secretRef:
+                name: {{ .Values.s3.existingSecret }}
+          {{- end }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/thefarm
+              readOnly: true
+            - name: data
+              mountPath: /data
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/thefarm-tls
+              readOnly: true
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: farm
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
+            initialDelaySeconds: 2
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: farm
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.tls.enabled }}
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "thefarm.fullname" . }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "thefarm.fullname" . }}
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ include "thefarm.tlsSecretName" . }}
+        {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

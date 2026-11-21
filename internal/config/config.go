@@ -23,6 +23,16 @@ type S3Config struct {
 	Prefix       string `yaml:"prefix"`         // object key prefix, default "cas/"
 }
 
+// TLSConfig enables HTTPS serving when both files are set (in-cluster, these
+// are typically a cert-manager Certificate's secret mounted into the pod).
+type TLSConfig struct {
+	CertFile string `yaml:"cert_file"`
+	KeyFile  string `yaml:"key_file"`
+}
+
+// Enabled reports whether TLS serving is configured.
+func (t TLSConfig) Enabled() bool { return t.CertFile != "" && t.KeyFile != "" }
+
 // Config is the top-level configuration.
 type Config struct {
 	Listen      string            `yaml:"listen"`
@@ -30,6 +40,7 @@ type Config struct {
 	DBPath      string            `yaml:"db_path"`
 	PolicyPath  string            `yaml:"policy_path"`
 	S3          S3Config          `yaml:"s3"`
+	TLS         TLSConfig         `yaml:"tls"`
 	Upstreams   map[string]string `yaml:"upstreams"` // host key -> base URL override
 	TagTTL      time.Duration     `yaml:"tag_ttl"`   // freshness window for mutable refs (tags)
 }

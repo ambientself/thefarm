@@ -1,0 +1,6 @@
+apiVersion: v2
+name: thefarm
+description: A pull-through cache and control plane for every dependency a cluster consumes
+type: application
+version: 0.1.0
+appVersion: "0.5.0"

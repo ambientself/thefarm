@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "thefarm.fullname" . }}
+  labels:
+    {{- include "thefarm.labels" . | nindent 4 }}
+data:
+  thefarm.yaml: |
+    listen: {{ .Values.listen | quote }}
+    {{- if .Values.externalUrl }}
+    external_url: {{ .Values.externalUrl | quote }}
+    {{- end }}
+    db_path: /data/thefarm.db
+    policy_path: /etc/thefarm/policy.yaml
+    tag_ttl: {{ .Values.tagTtl }}
+    s3:
+      bucket: {{ .Values.s3.bucket | quote }}
+      region: {{ .Values.s3.region | quote }}
+      {{- if .Values.s3.endpoint }}
+      endpoint: {{ .Values.s3.endpoint | quote }}
+      {{- end }}
+      use_path_style: {{ .Values.s3.usePathStyle }}
+      create_bucket: {{ .Values.s3.createBucket }}
+    {{- if .Values.tls.enabled }}
+    tls:
+      cert_file: /etc/thefarm-tls/tls.crt
+      key_file: /etc/thefarm-tls/tls.key
+    {{- end }}
+  policy.yaml: |
+    {{- .Values.policy | nindent 4 }}

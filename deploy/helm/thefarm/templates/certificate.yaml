@@ -1,0 +1,34 @@
+{{- if and .Values.tls.enabled .Values.tls.certManager.enabled }}
+{{- $svc := include "thefarm.fullname" . }}
+{{- if not .Values.tls.certManager.issuerRef }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $svc }}-selfsigned
+  labels:
+    {{- include "thefarm.labels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+{{- end }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $svc }}
+  labels:
+    {{- include "thefarm.labels" . | nindent 4 }}
+spec:
+  secretName: {{ include "thefarm.tlsSecretName" . }}
+  dnsNames:
+    - {{ $svc }}
+    - {{ $svc }}.{{ .Release.Namespace }}
+    - {{ $svc }}.{{ .Release.Namespace }}.svc
+    - {{ $svc }}.{{ .Release.Namespace }}.svc.cluster.local
+  issuerRef:
+    {{- if .Values.tls.certManager.issuerRef }}
+    {{- toYaml .Values.tls.certManager.issuerRef | nindent 4 }}
+    {{- else }}
+    name: {{ $svc }}-selfsigned
+    kind: Issuer
+    {{- end }}
+{{- end }}

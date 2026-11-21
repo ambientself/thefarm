@@ -56,6 +56,12 @@ Working end to end today:
   release binaries, tarballs, apt indexes; redirect chains (signed CDN URLs)
   followed server-side and never cached as keys; TTL + ETag/Last-Modified
   revalidation with stale-if-upstream-down.
+- **In-cluster** (M5): Helm chart ([deploy/helm/thefarm](deploy/helm/thefarm)),
+  containerd mirror integration ([deploy/containerd](deploy/containerd/README.md))
+  so node image pulls flow through the farm with upstream fallback, optional
+  TLS (cert-manager), and client identity: in-pod fetches resolve to
+  pod/namespace, node-level containerd pulls to `node/<name>` (InternalIP and
+  pod-CIDR gateway mapping). End-to-end script: [test/e2e-kind.sh](test/e2e-kind.sh).
 
 Plus policy enforcement, the inventory API, and the UI across all of them.
 See the roadmap at the bottom.
@@ -154,6 +160,8 @@ serve path.
 - ~~**M2** npm + classic Helm repos~~ ✓
 - ~~**M3** PyPI + Go module proxy~~ ✓
 - ~~**M4** crates.io sparse index + generic HTTP(S) artifacts~~ ✓
-- **M5** in-cluster: Helm chart, TLS + containerd mirror config, client pod/namespace identity
-- **M6** cache GC, Prometheus metrics, upstream credentials, UI filters
+- ~~**M5** in-cluster: Helm chart, TLS + containerd mirrors, client identity~~ ✓
+- **M6** cache GC, Prometheus metrics, upstream credentials (Docker Hub rate
+  limits), UI filters, CAS/metadata drift recovery (refetch when a pointer's
+  blob is gone — matters when a dev S3 emulator loses state but SQLite survives)
 - Later: vulnerability scanning over the inventory, air-gap export/import, MCP server over the API
