@@ -90,6 +90,19 @@ type GCConfig struct {
 	MinAge   time.Duration `yaml:"min_age"`   // never evict blobs accessed this recently (default 5m)
 }
 
+// VulnScanConfig drives the OSV.dev vulnerability scan over the inventory.
+// Enabled defaults to true; it is the only outbound call the farm makes that
+// no client asked for, so it can be turned off entirely.
+type VulnScanConfig struct {
+	Enabled  *bool         `yaml:"enabled"`  // default true
+	Interval time.Duration `yaml:"interval"` // sweep cadence (default 1h)
+	Rescan   time.Duration `yaml:"rescan"`   // re-check versions this often (default 24h)
+	OSVURL   string        `yaml:"osv_url"`  // default https://api.osv.dev (test override)
+}
+
+// On reports whether scanning is enabled.
+func (v VulnScanConfig) On() bool { return v.Enabled == nil || *v.Enabled }
+
 // UpstreamConfig configures one upstream host key. In YAML it is either a
 // bare string (a base-URL override, the pre-M6 form) or a mapping with url
 // and credentials. Username/password values are environment-expanded
@@ -119,16 +132,17 @@ type Config struct {
 	TLS         TLSConfig                 `yaml:"tls"`
 	Upstreams   map[string]UpstreamConfig `yaml:"upstreams"` // host key -> override/credentials
 	GC          GCConfig                  `yaml:"gc"`
+	VulnScan    VulnScanConfig            `yaml:"vulnscan"`
 	TagTTL      time.Duration             `yaml:"tag_ttl"` // freshness window for mutable refs (tags)
 }
 
 // Default returns the built-in defaults.
 func Default() *Config {
 	return &Config{
-		Listen:     ":5000",
-		DBPath:     "data/thefarm.db",
-		TagTTL:     5 * time.Minute,
-		S3:         S3Config{Bucket: "thefarm", Prefix: "cas/"},
+		Listen: ":5000",
+		DBPath: "data/thefarm.db",
+		TagTTL: 5 * time.Minute,
+		S3:     S3Config{Bucket: "thefarm", Prefix: "cas/"},
 	}
 }
 
@@ -161,6 +175,15 @@ func Load(path string) (*Config, error) {
 	}
 	if cfg.GC.MinAge <= 0 {
 		cfg.GC.MinAge = 5 * time.Minute
+	}
+	if cfg.VulnScan.Interval <= 0 {
+		cfg.VulnScan.Interval = time.Hour
+	}
+	if cfg.VulnScan.Rescan <= 0 {
+		cfg.VulnScan.Rescan = 24 * time.Hour
+	}
+	if cfg.VulnScan.OSVURL == "" {
+		cfg.VulnScan.OSVURL = "https://api.osv.dev"
 	}
 	for host, up := range cfg.Upstreams {
 		up.Username = os.ExpandEnv(up.Username)

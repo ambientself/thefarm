@@ -74,6 +74,14 @@ Working end to end today:
   the Model Context Protocol (`claude mcp add --transport http thefarm
   http://farm:5050/mcp`) — including `check_policy`, a dry run that answers
   "would the cluster be allowed to pull this?" before a dependency is added.
+- **Vulnerability scanning**: every package version in the inventory (npm,
+  PyPI, Go modules, crates) is checked against [OSV.dev](https://osv.dev)
+  periodically — the inventory *is* the SBOM, so there are no agents or
+  lockfile scans. Findings (severity, CVSS, CVE aliases, the fixed version)
+  surface in `/api/v1/vulns`, the UI, the `list_vulnerabilities` MCP tool,
+  and `/metrics`. Report-only: findings never block a pull. Container
+  images/Helm charts/generic artifacts are not scanned (no package-level
+  identity without SBOM extraction — a later milestone).
 
 Plus policy enforcement, the inventory API, and the UI across all of them.
 See the roadmap at the bottom.
@@ -177,4 +185,6 @@ serve path.
 - ~~**M6** cache GC, Prometheus metrics, upstream credentials, UI filters,
   CAS/metadata drift recovery~~ ✓
 - ~~MCP server over the API~~ ✓
-- Later: vulnerability scanning over the inventory, air-gap export/import
+- ~~Vulnerability scanning over the inventory (OSV.dev)~~ ✓
+- Later: image-content scanning (SBOM extraction), policy rules over vuln
+  findings, air-gap export/import

@@ -35,7 +35,13 @@ garbage-collected under a size cap, so cached bytes can be far smaller than
 the inventory suggests — evicted content transparently refetches on its next
 pull; a small cache is not an error. artifacts_by_type counts every artifact
 name the farm has ever seen, including index-only entries no file was served
-for, so it can exceed the version rows list_artifacts returns.`
+for, so it can exceed the version rows list_artifacts returns.
+Package versions in the inventory (npm, pypi, gomod, crates) are scanned
+against the OSV.dev vulnerability database on a cadence and rescanned
+periodically; list_vulnerabilities reports the findings. Versions pulled very
+recently may not be scanned yet, and oci, helm, and generic artifacts are not
+scanned at all (no package-level identity without SBOM extraction), so an
+empty result is not a clean bill of health for those.`
 
 // Handler returns the /mcp HTTP handler over the shared services.
 func Handler(s *core.Services) http.Handler {
@@ -148,6 +154,26 @@ func New(s *core.Services) *mcp.Server {
 		return nil, checkPolicyOut{Allow: dec.Allow, RuleID: dec.RuleID, Reason: dec.Reason}, nil
 	})
 
+	type listVulnsIn struct {
+		Type        string `json:"type,omitempty" jsonschema:"artifact type filter: npm, pypi, gomod or crates; empty = all scanned types"`
+		MinSeverity string `json:"min_severity,omitempty" jsonschema:"drop findings below this bucket: critical, high, medium or low; empty = all"`
+		Query       string `json:"query,omitempty" jsonschema:"substring match on name, upstream, version, advisory id, or aliases"`
+		Limit       int    `json:"limit,omitempty" jsonschema:"max rows (default 50, cap 500)"`
+	}
+	type listVulnsOut struct {
+		Items []meta.VulnFinding `json:"items"`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "list_vulnerabilities",
+		Description: "Known vulnerabilities (from OSV.dev) affecting package versions the cluster has " +
+			"pulled, most severe first: advisory id, CVE aliases, severity, CVSS score, and the fixed " +
+			"version to upgrade to. Covers npm, pypi, gomod, and crates; oci/helm/generic artifacts " +
+			"are not scanned, and very recent pulls may not be scanned yet.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listVulnsIn) (*mcp.CallToolResult, listVulnsOut, error) {
+		items, err := s.Meta.ListVulnFindings(ctx, in.Type, in.MinSeverity, in.Query, clampLimit(in.Limit, 50, 500))
+		return nil, listVulnsOut{Items: items}, err
+	})
+
 	type getPolicyOut struct {
 		Path   string `json:"path"`
 		Policy string `json:"policy"`
@@ -173,6 +199,7 @@ func New(s *core.Services) *mcp.Server {
 		BlobBytes       int64            `json:"blob_bytes"`
 		BlobCount       int64            `json:"blob_count"`
 		ArtifactsByType map[string]int64 `json:"artifacts_by_type"`
+		VulnsBySeverity map[string]int64 `json:"vulns_by_severity"`
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "store_usage",
@@ -190,7 +217,11 @@ func New(s *core.Services) *mcp.Server {
 		if err != nil {
 			return nil, usageOut{}, err
 		}
-		return nil, usageOut{BlobBytes: bytes, BlobCount: count, ArtifactsByType: byType}, nil
+		bySev, err := s.Meta.VulnSeverityCounts(ctx)
+		if err != nil {
+			return nil, usageOut{}, err
+		}
+		return nil, usageOut{BlobBytes: bytes, BlobCount: count, ArtifactsByType: byType, VulnsBySeverity: bySev}, nil
 	})
 
 	return srv

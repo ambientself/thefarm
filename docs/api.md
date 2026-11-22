@@ -47,6 +47,25 @@ Fields: `at`, `allowed`, `rule_id` (empty = default applied), `reason`,
 `type` filters by artifact type; `q` substring-matches name, upstream, and
 version; `limit` caps rows (default 200, cap 1000).
 
+## GET /api/v1/vulns
+
+Known vulnerabilities (from [OSV.dev](https://osv.dev)) affecting package
+versions in the inventory, most severe first. Report-only: findings never
+block a pull. Covers `npm`, `pypi`, `gomod`, and `crates`; `oci`, `helm`, and
+`generic` artifacts are not scanned, and versions pulled very recently may not
+be scanned yet (sweeps run on `vulnscan.interval`, rescans on
+`vulnscan.rescan`).
+
+Query parameters:
+- `type` — artifact type filter
+- `severity` — minimum severity bucket: `critical`, `high`, `medium`, `low`
+- `q` — substring match on name, upstream, version, advisory id, aliases
+- `limit` — max rows (default 200, cap 1000)
+
+Fields: `type`, `upstream`, `name`, `version`, `vuln_id` (OSV id),
+`aliases` (comma-joined, mostly CVEs), `severity`, `cvss_score`, `summary`,
+`fixed_version` (best-effort "upgrade to" hint).
+
 ## MCP server
 
 `/mcp` speaks the Model Context Protocol (streamable HTTP, stateless) so AI
@@ -64,6 +83,7 @@ Tools (all read-only):
 | `list_pulls` | recent pulls with cache outcome and client identity |
 | `list_policy_decisions` | recent verdicts per rule (`denied_only` filter) |
 | `check_policy` | dry-run: would this type/upstream/name/version be allowed, and which rule decides? Nothing is fetched or recorded. |
+| `list_vulnerabilities` | OSV findings over the inventory (type / min_severity / query filters) |
 | `get_policy` | the live policy YAML |
 | `store_usage` | cache totals and artifact counts per type |
 
@@ -89,4 +109,7 @@ stability contract is Prometheus's own naming rules). Notable series:
 | `thefarm_upstream_errors_total` | `host` | upstream fetches with no HTTP response |
 | `thefarm_blob_store_bytes` / `_blobs` | — | tracked cache usage |
 | `thefarm_gc_evicted_blobs_total` / `_bytes_total` | — | cache eviction work |
+| `thefarm_vuln_findings` | `severity` | current findings over the inventory |
+| `thefarm_vuln_scanned_versions_total` | — | versions checked against OSV |
+| `thefarm_vuln_osv_errors_total` | — | failed OSV API calls |
 | `thefarm_inventory_dropped_events_total` | — | inventory events dropped under pressure |

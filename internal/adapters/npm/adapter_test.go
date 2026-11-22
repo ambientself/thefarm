@@ -47,7 +47,7 @@ func newFakeNpm(t *testing.T) *fakeNpm {
 	mux := http.NewServeMux()
 	packument := func(name string) map[string]any {
 		return map[string]any{
-			"name":     name,
+			"name":      name,
 			"dist-tags": map[string]string{"latest": "1.3.0"},
 			"versions": map[string]any{
 				"1.3.0": map[string]any{

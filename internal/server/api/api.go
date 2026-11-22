@@ -30,6 +30,12 @@ func Routes(s *core.Services) chi.Router {
 		items, err := s.Meta.ListDecisions(req.Context(), limitParam(req, 100, 1000))
 		writeJSON(w, items, err)
 	})
+	r.Get("/vulns", func(w http.ResponseWriter, req *http.Request) {
+		qp := req.URL.Query()
+		items, err := s.Meta.ListVulnFindings(req.Context(),
+			qp.Get("type"), qp.Get("severity"), qp.Get("q"), limitParam(req, 200, 1000))
+		writeJSON(w, items, err)
+	})
 	return r
 }
 

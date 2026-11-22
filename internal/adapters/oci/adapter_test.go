@@ -330,9 +330,9 @@ func TestUnknownUpstreamRepo(t *testing.T) {
 
 func TestSplitPath(t *testing.T) {
 	cases := []struct {
-		in                          string
-		hostkey, name, kind, ref    string
-		ok                          bool
+		in                       string
+		hostkey, name, kind, ref string
+		ok                       bool
 	}{
 		{"docker.io/library/nginx/manifests/1.25", "docker.io", "library/nginx", "manifests", "1.25", true},
 		{"ghcr.io/fluxcd/flux-cli/blobs/sha256:abc", "ghcr.io", "fluxcd/flux-cli", "blobs", "sha256:abc", true},

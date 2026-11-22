@@ -31,6 +31,7 @@ import (
 	"github.com/ambientself/thefarm/internal/core/meta"
 	"github.com/ambientself/thefarm/internal/core/policy"
 	"github.com/ambientself/thefarm/internal/core/upstream"
+	"github.com/ambientself/thefarm/internal/core/vuln"
 	"github.com/ambientself/thefarm/internal/kubeid"
 	"github.com/ambientself/thefarm/internal/metrics"
 	"github.com/ambientself/thefarm/internal/server"
@@ -109,6 +110,9 @@ func run(log *slog.Logger, configPath, listenOverride, policyOverride string) er
 	metrics.RegisterStoreGauges(db)
 	if cfg.GC.MaxBytes > 0 {
 		go gc.New(store, db, log, int64(cfg.GC.MaxBytes), cfg.GC.Interval, cfg.GC.MinAge).Run(ctx)
+	}
+	if cfg.VulnScan.On() {
+		go vuln.New(db, log, cfg.VulnScan).Run(ctx)
 	}
 
 	services := &core.Services{

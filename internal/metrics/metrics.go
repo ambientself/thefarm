@@ -59,6 +59,24 @@ var (
 		Help: "Inventory events dropped because the buffer was full.",
 	})
 
+	// VulnScannedVersions counts versions checked against OSV.
+	VulnScannedVersions = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "thefarm_vuln_scanned_versions_total",
+		Help: "Inventory versions checked against the OSV vulnerability database.",
+	})
+
+	// VulnOSVErrors counts failed OSV API calls.
+	VulnOSVErrors = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "thefarm_vuln_osv_errors_total",
+		Help: "OSV API calls that failed.",
+	})
+
+	// VulnFindings gauges current findings per severity; set after each sweep.
+	VulnFindings = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "thefarm_vuln_findings",
+		Help: "Current vulnerability findings over the inventory, by severity.",
+	}, []string{"severity"})
+
 	// GCEvictedBlobs / GCEvictedBytes count cache eviction work.
 	GCEvictedBlobs = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "thefarm_gc_evicted_blobs_total",

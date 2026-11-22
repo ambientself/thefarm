@@ -1,0 +1,198 @@
+package meta
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+)
+
+// --- vulnerability scanning ---
+
+// VersionRef identifies one inventory version for the scanner.
+type VersionRef struct {
+	VersionID int64
+	Type      string
+	Upstream  string
+	Name      string
+	Version   string
+}
+
+// VersionsToScan returns up to limit versions of the given artifact types that
+// have never been scanned or were last scanned before cutoff, least-recently
+// scanned first. Versionless rows (by-digest-only entries) are skipped — there
+// is nothing to query an advisory database with.
+func (d *DB) VersionsToScan(ctx context.Context, types []string, cutoff int64, limit int) ([]VersionRef, error) {
+	if len(types) == 0 {
+		return nil, nil
+	}
+	ph := strings.Repeat("?,", len(types))
+	args := make([]any, 0, len(types)+2)
+	for _, t := range types {
+		args = append(args, t)
+	}
+	args = append(args, cutoff, limit)
+	rows, err := d.sql.QueryContext(ctx, fmt.Sprintf(`
+		SELECT v.id, a.type, a.upstream, a.name, v.version
+		FROM versions v
+		JOIN artifacts a ON a.id = v.artifact_id
+		LEFT JOIN scan_state s ON s.version_id = v.id
+		WHERE a.type IN (%s) AND v.version != ''
+		  AND (s.version_id IS NULL OR s.scanned_at < ?)
+		ORDER BY COALESCE(s.scanned_at, 0) ASC LIMIT ?`, ph[:len(ph)-1]), args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []VersionRef
+	for rows.Next() {
+		var r VersionRef
+		if err := rows.Scan(&r.VersionID, &r.Type, &r.Upstream, &r.Name, &r.Version); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// VulnRecord is one cached advisory.
+type VulnRecord struct {
+	ID        string
+	Aliases   string // comma-joined
+	Summary   string
+	Severity  string // critical/high/medium/low/unknown
+	CVSSScore float64
+	Modified  string // OSV modified timestamp
+}
+
+// UpsertVuln stores or refreshes an advisory.
+func (d *DB) UpsertVuln(ctx context.Context, v VulnRecord) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	_, err := d.sql.ExecContext(ctx, `
+		INSERT INTO vulns(id, aliases, summary, severity, cvss_score, modified, fetched_at)
+		VALUES(?,?,?,?,?,?,?)
+		ON CONFLICT(id) DO UPDATE SET
+		  aliases=excluded.aliases, summary=excluded.summary, severity=excluded.severity,
+		  cvss_score=excluded.cvss_score, modified=excluded.modified, fetched_at=excluded.fetched_at`,
+		v.ID, v.Aliases, v.Summary, v.Severity, v.CVSSScore, v.Modified, now())
+	return err
+}
+
+// VulnModified returns the stored modified timestamp for an advisory id;
+// ok is false when the advisory is unknown.
+func (d *DB) VulnModified(ctx context.Context, id string) (string, bool, error) {
+	var m string
+	err := d.sql.QueryRowContext(ctx, `SELECT modified FROM vulns WHERE id=?`, id).Scan(&m)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	return m, err == nil, err
+}
+
+// VersionVuln is one finding to record against a version.
+type VersionVuln struct {
+	VulnID       string
+	FixedVersion string
+}
+
+// SetVersionVulns atomically replaces a version's findings and marks it
+// scanned, so a clean version is remembered as checked too.
+func (d *DB) SetVersionVulns(ctx context.Context, versionID int64, findings []VersionVuln) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	tx, err := d.sql.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM version_vulns WHERE version_id=?`, versionID); err != nil {
+		return err
+	}
+	for _, f := range findings {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO version_vulns(version_id, vuln_id, fixed_version) VALUES(?,?,?)`,
+			versionID, f.VulnID, f.FixedVersion); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO scan_state(version_id, scanned_at) VALUES(?,?)
+		ON CONFLICT(version_id) DO UPDATE SET scanned_at=excluded.scanned_at`,
+		versionID, now()); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// VulnFinding is one report row: an advisory affecting an inventory version.
+type VulnFinding struct {
+	Type         string  `json:"type"`
+	Upstream     string  `json:"upstream"`
+	Name         string  `json:"name"`
+	Version      string  `json:"version"`
+	VulnID       string  `json:"vuln_id"`
+	Aliases      string  `json:"aliases,omitempty"`
+	Severity     string  `json:"severity"`
+	CVSSScore    float64 `json:"cvss_score,omitempty"`
+	Summary      string  `json:"summary,omitempty"`
+	FixedVersion string  `json:"fixed_version,omitempty"`
+}
+
+const severityRank = `CASE w.severity
+	WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END`
+
+// ListVulnFindings returns findings, most severe first. typ filters by
+// artifact type, minSeverity drops findings below that bucket, and q
+// substring-matches name, upstream, version, advisory id, and aliases.
+func (d *DB) ListVulnFindings(ctx context.Context, typ, minSeverity, q string, limit int) ([]VulnFinding, error) {
+	minRank := map[string]int{"critical": 4, "high": 3, "medium": 2, "low": 1}[minSeverity]
+	rows, err := d.sql.QueryContext(ctx, `
+		SELECT a.type, a.upstream, a.name, v.version, w.id, w.aliases, w.severity, w.cvss_score, w.summary, vv.fixed_version
+		FROM version_vulns vv
+		JOIN versions v ON v.id = vv.version_id
+		JOIN artifacts a ON a.id = v.artifact_id
+		JOIN vulns w ON w.id = vv.vuln_id
+		WHERE (?1 = '' OR a.type = ?1)
+		  AND `+severityRank+` >= ?2
+		  AND (?3 = '' OR a.name LIKE '%'||?3||'%' OR a.upstream LIKE '%'||?3||'%'
+		       OR v.version LIKE '%'||?3||'%' OR w.id LIKE '%'||?3||'%' OR w.aliases LIKE '%'||?3||'%')
+		ORDER BY `+severityRank+` DESC, w.cvss_score DESC, a.name ASC, v.version ASC
+		LIMIT ?4`, typ, minRank, q, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []VulnFinding{}
+	for rows.Next() {
+		var f VulnFinding
+		if err := rows.Scan(&f.Type, &f.Upstream, &f.Name, &f.Version, &f.VulnID, &f.Aliases,
+			&f.Severity, &f.CVSSScore, &f.Summary, &f.FixedVersion); err != nil {
+			return nil, err
+		}
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}
+
+// VulnSeverityCounts returns the number of findings per severity bucket.
+func (d *DB) VulnSeverityCounts(ctx context.Context) (map[string]int64, error) {
+	rows, err := d.sql.QueryContext(ctx, `
+		SELECT w.severity, COUNT(*) FROM version_vulns vv JOIN vulns w ON w.id = vv.vuln_id
+		GROUP BY w.severity`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := map[string]int64{}
+	for rows.Next() {
+		var sev string
+		var n int64
+		if err := rows.Scan(&sev, &n); err != nil {
+			return nil, err
+		}
+		out[sev] = n
+	}
+	return out, rows.Err()
+}

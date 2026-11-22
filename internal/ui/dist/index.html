@@ -7,12 +7,12 @@
 <style>
   :root {
     --bg: #ffffff; --fg: #1a1f16; --muted: #6b7366; --line: #e3e7e0;
-    --accent: #3d6b35; --chip: #eef2ec; --deny: #a33a2e;
+    --accent: #3d6b35; --chip: #eef2ec; --deny: #a33a2e; --warn: #a3702e;
   }
   @media (prefers-color-scheme: dark) {
     :root {
       --bg: #141712; --fg: #e4e8e0; --muted: #8d9487; --line: #2a2f26;
-      --accent: #8fbc85; --chip: #1e241b; --deny: #e07a6d;
+      --accent: #8fbc85; --chip: #1e241b; --deny: #e07a6d; --warn: #dca55f;
     }
   }
   body { background: var(--bg); color: var(--fg); font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; margin: 0; padding: 0 16px; }
@@ -35,6 +35,11 @@
   .chip { background: var(--chip); border-radius: 4px; padding: 1px 6px; font-size: 12px; }
   .deny { color: var(--deny); font-weight: 600; }
   .allow { color: var(--accent); }
+  .sev { border-radius: 4px; padding: 1px 8px; font-size: 12px; font-weight: 600; }
+  .sev-critical, .sev-high { color: var(--deny); background: color-mix(in srgb, var(--deny) 12%, transparent); }
+  .sev-medium { color: var(--warn); background: color-mix(in srgb, var(--warn) 12%, transparent); }
+  .sev-low, .sev-unknown { color: var(--muted); background: var(--chip); }
+  a { color: var(--accent); }
   .empty { color: var(--muted); padding: 32px 0; }
   .muted { color: var(--muted); }
 </style>
@@ -47,6 +52,7 @@
     <button data-view="artifacts" aria-pressed="true">Artifacts</button>
     <button data-view="pulls" aria-pressed="false">Pulls</button>
     <button data-view="decisions" aria-pressed="false">Policy decisions</button>
+    <button data-view="vulns" aria-pressed="false">Vulnerabilities</button>
   </nav>
   <div class="filters">
     <select id="typeFilter" title="Artifact type">
@@ -58,6 +64,13 @@
       <option value="">allow + deny</option>
       <option value="deny">denied only</option>
       <option value="allow">allowed only</option>
+    </select>
+    <select id="severityFilter" title="Minimum severity" hidden>
+      <option value="">all severities</option>
+      <option value="critical">critical</option>
+      <option value="high">high +</option>
+      <option value="medium">medium +</option>
+      <option value="low">low +</option>
     </select>
     <input id="textFilter" type="search" placeholder="filter by name, client, rule, digest…">
   </div>
@@ -77,13 +90,14 @@ const shortDigest = (d) => d ? '<span class="mono" title="' + esc(d) + '">' + es
 
 const typeFilter = document.getElementById('typeFilter');
 const verdictFilter = document.getElementById('verdictFilter');
+const severityFilter = document.getElementById('severityFilter');
 const textFilter = document.getElementById('textFilter');
 
 function applyFilters(view, items) {
   const typ = typeFilter.value;
   if (typ) {
     if (view === 'decisions') items = items.filter(d => d.artifact_type === typ);
-    // artifacts filter server-side; pulls have no type field
+    // artifacts and vulns filter server-side; pulls have no type field
   }
   if (view === 'decisions' && verdictFilter.value) {
     const wantAllow = verdictFilter.value === 'allow';
@@ -99,10 +113,14 @@ function applyFilters(view, items) {
 
 async function load(view) {
   verdictFilter.hidden = view !== 'decisions';
+  severityFilter.hidden = view !== 'vulns';
   let items;
   try {
-    const typeQ = (view === 'artifacts' && typeFilter.value) ? '?type=' + encodeURIComponent(typeFilter.value) : '';
-    const res = await fetch('/api/v1/' + view + typeQ);
+    const params = new URLSearchParams();
+    if ((view === 'artifacts' || view === 'vulns') && typeFilter.value) params.set('type', typeFilter.value);
+    if (view === 'vulns' && severityFilter.value) params.set('severity', severityFilter.value);
+    const qs = params.toString();
+    const res = await fetch('/api/v1/' + view + (qs ? '?' + qs : ''));
     items = (await res.json()).items || [];
   } catch (e) {
     content.innerHTML = '<p class="empty">Failed to load: ' + esc(e.message) + '</p>';
@@ -147,12 +165,24 @@ async function load(view) {
         esc(d.version || ''),
         esc(d.client_ns || d.client_ip || ''),
       ])),
+    vulns: () => table(
+      ['Severity','Type','Artifact','Advisory','CVSS','Fixed in','Summary'],
+      items.map(v => [
+        '<span class="sev sev-' + esc(v.severity) + '">' + esc(v.severity) + '</span>',
+        '<span class="chip">' + esc(v.type) + '</span>',
+        '<span class="mono">' + esc(v.name) + '@' + esc(v.version) + '</span>',
+        '<a class="mono" target="_blank" rel="noopener" href="https://osv.dev/vulnerability/' +
+          encodeURIComponent(v.vuln_id) + '" title="' + esc(v.aliases) + '">' + esc(v.vuln_id) + '</a>',
+        '<td-num>' + (v.cvss_score ? v.cvss_score.toFixed(1) : ''),
+        v.fixed_version ? '<span class="mono">' + esc(v.fixed_version) + '</span>' : '<span class="muted">—</span>',
+        '<span class="muted">' + esc((v.summary || '').slice(0, 90)) + '</span>',
+      ])),
   };
   content.innerHTML = render[view]();
 }
 
 function table(heads, rows) {
-  const h = heads.map(x => '<th' + (x === 'Size' || x === 'Pulls' ? ' class="num"' : '') + '>' + x + '</th>').join('');
+  const h = heads.map(x => '<th' + (x === 'Size' || x === 'Pulls' || x === 'CVSS' ? ' class="num"' : '') + '>' + x + '</th>').join('');
   const b = rows.map(r => '<tr>' + r.map(c =>
     c.startsWith('<td-num>') ? '<td class="num">' + c.slice(8) + '</td>' : '<td>' + c + '</td>'
   ).join('') + '</tr>').join('');
@@ -169,6 +199,7 @@ const reload = () => {
 };
 typeFilter.addEventListener('change', reload);
 verdictFilter.addEventListener('change', reload);
+severityFilter.addEventListener('change', reload);
 textFilter.addEventListener('input', reload);
 load('artifacts');
 setInterval(() => {

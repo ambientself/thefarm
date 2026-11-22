@@ -115,7 +115,7 @@ func TestTools(t *testing.T) {
 	for _, tl := range tools.Tools {
 		names[tl.Name] = true
 	}
-	for _, want := range []string{"list_artifacts", "list_pulls", "list_policy_decisions", "check_policy", "get_policy", "store_usage"} {
+	for _, want := range []string{"list_artifacts", "list_pulls", "list_policy_decisions", "check_policy", "get_policy", "store_usage", "list_vulnerabilities"} {
 		if !names[want] {
 			t.Fatalf("tool %s missing (have %v)", want, names)
 		}
@@ -167,6 +167,23 @@ func TestTools(t *testing.T) {
 		t.Fatalf("get_policy: %v", out)
 	}
 
+	// list_vulnerabilities over a seeded finding.
+	db.UpsertVuln(ctx, meta.VulnRecord{
+		ID: "GHSA-TEST", Aliases: "CVE-2024-0001", Summary: "bad", Severity: "critical", CVSSScore: 9.8, Modified: "m1"})
+	db.SetVersionVulns(ctx, verID, []meta.VersionVuln{{VulnID: "GHSA-TEST", FixedVersion: "1.3.1"}})
+	out = call(t, session, "list_vulnerabilities", map[string]any{"min_severity": "high"})
+	vulns := out["items"].([]any)
+	if len(vulns) != 1 {
+		t.Fatalf("list_vulnerabilities: %v", out)
+	}
+	vf := vulns[0].(map[string]any)
+	if vf["vuln_id"] != "GHSA-TEST" || vf["name"] != "left-pad" || vf["fixed_version"] != "1.3.1" {
+		t.Fatalf("vuln finding: %v", vf)
+	}
+	if out := call(t, session, "list_vulnerabilities", map[string]any{"query": "no-such-cve"}); len(out["items"].([]any)) != 0 {
+		t.Fatal("vuln query filter did not filter")
+	}
+
 	// store_usage totals.
 	out = call(t, session, "store_usage", nil)
 	if out["blob_bytes"] != float64(3500) || out["blob_count"] != float64(1) {
@@ -174,6 +191,9 @@ func TestTools(t *testing.T) {
 	}
 	if byType := out["artifacts_by_type"].(map[string]any); byType["npm"] != float64(1) {
 		t.Fatalf("artifacts_by_type: %v", byType)
+	}
+	if bySev := out["vulns_by_severity"].(map[string]any); bySev["critical"] != float64(1) {
+		t.Fatalf("vulns_by_severity: %v", bySev)
 	}
 }
 
