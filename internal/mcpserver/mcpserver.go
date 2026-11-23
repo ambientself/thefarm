@@ -40,8 +40,8 @@ Package versions in the inventory (npm, pypi, gomod, crates) are scanned
 against the OSV.dev vulnerability database on a cadence and rescanned
 periodically; list_vulnerabilities reports the findings. Container images are
 scanned too: the farm extracts the packages inside cached image layers (OS
-packages from apk and dpkg databases, Python and Node packages from installed
-metadata; rpm-based distros and Go binaries are not yet read) and scans those
+packages from apk, dpkg, and rpm databases, Python and Node packages from
+installed metadata, Go modules from Go binaries' build info) and scans those
 — list_image_packages shows what was found in an image, and image findings in
 list_vulnerabilities carry the affected package. Only layers clients actually
 pulled through the farm can be read, so an image's scan may be pending or

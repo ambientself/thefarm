@@ -85,14 +85,19 @@ Working end to end today:
   the farm already holds — the layers clients pulled are unpacked in memory
   (never written to disk) and the package inventories inside are read: OS
   packages from apk and dpkg databases (Alpine, Debian, Ubuntu, Wolfi,
-  Chainguard, distroless `status.d`) and language packages from Python
-  dist-info and `node_modules` metadata. Those feed the same OSV scan, with
-  findings attributed to the package inside the image. The extracted SBOM is
-  queryable (`/api/v1/image-packages`, the `list_image_packages` MCP tool).
-  Only layers that were actually pulled through the farm can be read, so a
-  partially pulled image scans partially (and completes as layers arrive —
-  each cold layer re-arms the scan). RPM databases and Go binary build info
-  are not read yet.
+  Chainguard, distroless `status.d`) and from rpm databases in all three of
+  rpm's on-disk formats (Red Hat, AlmaLinux, Rocky Linux, SUSE/openSUSE,
+  Azure Linux — each mapped to its OSV ecosystem; rpms are reported under
+  both the installed package and its source package, since OSV's rpm
+  advisories key on either), language packages from Python dist-info and
+  `node_modules` metadata, and the module lists embedded in Go binaries
+  (detected by mode bits plus ELF/Mach-O magic, bounded in size and count;
+  the toolchain itself scans as `stdlib`). Those feed the same OSV scan,
+  with findings attributed to the package inside the image. The extracted
+  SBOM is queryable (`/api/v1/image-packages`, the `list_image_packages` MCP
+  tool). Only layers that were actually pulled through the farm can be read,
+  so a partially pulled image scans partially (and completes as layers
+  arrive — each cold layer re-arms the scan).
 - **Policy over findings**: a rule can gate pulls on the scan results —
   `match: { vulns: high }` denies any version with a known finding at or
   above that severity, and the client's error names the advisory
@@ -276,4 +281,4 @@ serve path.
 - ~~Policy rules over vuln findings (`vulns: high`)~~ ✓
 - ~~Image-content scanning (SBOM extraction from cached layers)~~ ✓
 - ~~Air-gap export/import + offline mode~~ ✓
-- Later: rpm package databases and Go binary build info in image scans
+- ~~Later: rpm package databases and Go binary build info in image scans~~ ✓

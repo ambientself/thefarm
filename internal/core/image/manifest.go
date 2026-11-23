@@ -4,9 +4,10 @@
 // it has already been asked to cache.
 //
 // Coverage: OS package databases (Alpine/Wolfi/Chainguard apk, Debian/Ubuntu
-// dpkg including distroless status.d) and language package metadata (Python
-// dist-info/egg-info, node_modules package.json). RPM databases and Go binary
-// build info are not read (later milestone).
+// dpkg including distroless status.d, rpm in all three of its on-disk formats
+// for the Red Hat/SUSE/Azure Linux families), language package metadata
+// (Python dist-info/egg-info, node_modules package.json), and the module
+// lists embedded in Go binaries.
 package image
 
 import (

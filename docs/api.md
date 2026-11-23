@@ -84,8 +84,11 @@ only), `vuln_id` (OSV id), `aliases` (comma-joined, mostly CVEs), `severity`,
 ## GET /api/v1/image-packages
 
 The package inventory (SBOM) extracted from a cached container image's
-layers: OS packages (apk/dpkg) and Python/Node packages, each with the OSV
-ecosystem it was matched under.
+layers: OS packages (apk/dpkg/rpm — rpms appear under both the installed
+package and its source package, since OSV advisories key on either),
+Python/Node packages, and Go modules from Go binaries' embedded build info
+(including the toolchain as `stdlib`), each with the OSV ecosystem it was
+matched under.
 
 Query parameters: `upstream` (registry host key), `name` (normalized image
 name, e.g. `library/alpine`), `version` (a tag, or an index/manifest digest).

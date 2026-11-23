@@ -63,7 +63,8 @@ const imageBatch = 25
 
 // extractorVersion is folded into the layer hash: bumping it forces
 // re-extraction of every image after a parser upgrade.
-const extractorVersion = "1"
+// 2: rpm package databases and Go binary build info.
+const extractorVersion = "2"
 
 // Scanner periodically checks inventory versions against OSV.
 type Scanner struct {

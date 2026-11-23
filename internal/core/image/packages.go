@@ -7,8 +7,9 @@ import (
 	"strings"
 )
 
-// parseFiles turns the collected tracked files into a package list.
-func parseFiles(files map[string][]byte) []Package {
+// parseFiles turns the collected tracked files and Go-binary build info into
+// a package list.
+func parseFiles(files map[string][]byte, gobins map[string][]Package) []Package {
 	var out []Package
 	eco := osEcosystem(files)
 	if eco != "" {
@@ -26,6 +27,17 @@ func parseFiles(files map[string][]byte) []Package {
 				out = append(out, parseDpkgStanzas(b, eco, false)...)
 			}
 		}
+		for _, p := range rpmDBPaths {
+			if b, ok := files[p]; ok {
+				if pkgs := parseRpmDB(b, eco); len(pkgs) > 0 {
+					out = append(out, pkgs...)
+					break
+				}
+			}
+		}
+	}
+	for _, pkgs := range gobins {
+		out = append(out, pkgs...)
 	}
 	for p, b := range files {
 		switch {
@@ -102,7 +114,38 @@ func osEcosystem(files map[string][]byte) string {
 		return "Wolfi"
 	case "chainguard":
 		return "Chainguard"
+	case "rhel":
+		// Red Hat records carry CPE-style suffixes (Red Hat:enterprise_linux:9);
+		// the bare ecosystem matches across them, and os-release has no clean
+		// mapping onto those suffixes anyway.
+		return "Red Hat"
+	case "almalinux":
+		if major, _, _ := strings.Cut(verID, "."); major != "" {
+			return "AlmaLinux:" + major
+		}
+		return ""
+	case "rocky":
+		if major, _, _ := strings.Cut(verID, "."); major != "" {
+			return "Rocky Linux:" + major
+		}
+		return ""
+	case "mariner", "azurelinux":
+		// CBL-Mariner and its successor both publish under Azure Linux.
+		if major, _, _ := strings.Cut(verID, "."); major != "" {
+			return "Azure Linux:" + major
+		}
+		return ""
+	case "sles", "sle-micro":
+		return "SUSE"
+	case "opensuse-tumbleweed":
+		return "openSUSE:Tumbleweed"
+	case "opensuse-leap", "opensuse":
+		return "openSUSE"
 	}
+	// Deliberately unmapped rpm distros: Fedora and Amazon Linux have no
+	// OSV.dev ecosystem (the API rejects unknown ecosystems, which would fail
+	// the whole query batch), so their packages are skipped like any unknown
+	// distro's.
 	return ""
 }
 
