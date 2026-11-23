@@ -167,7 +167,7 @@ func newFarm(t *testing.T) *farm {
 		}), log),
 		Flight: &singleflight.Group{}, Log: log, Config: config.Default(),
 	}
-	handler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{})
+	handler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{}, "")
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	return &farm{srv: srv, db: db, store: store, fake: fake}
@@ -219,7 +219,7 @@ func TestAirGapOfflineServing(t *testing.T) {
 		Store: storeB, Meta: dbB, Policy: engine, Inventory: syncRecorder{dbB},
 		Upstreams: resolver, Flight: &singleflight.Group{}, Log: log, Config: cfgB,
 	}
-	srvB := httptest.NewServer(server.New(servicesB, []core.ProtocolAdapter{New()}, kubeid.Noop{}))
+	srvB := httptest.NewServer(server.New(servicesB, []core.ProtocolAdapter{New()}, kubeid.Noop{}, ""))
 	t.Cleanup(srvB.Close)
 
 	before := a.fake.packumentGets.Load() + a.fake.tarballGets.Load()
@@ -503,7 +503,7 @@ func TestColdCacheSurvivesClientClose(t *testing.T) {
 		}), log),
 		Flight: &singleflight.Group{}, Log: log, Config: config.Default(),
 	}
-	farmHandler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{})
+	farmHandler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{}, "")
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithCancel(r.Context())
 		store.cancel.Store(&cancel)

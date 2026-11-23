@@ -24,6 +24,14 @@ s3:
   use_path_style: true   # required by local emulators
   create_bucket: true    # create the bucket at startup (dev convenience)
 
+# Management-surface auth: when a token is set, /api/v1 and /mcp require
+# "Authorization: Bearer <token>" (the UI asks for it once and remembers it).
+# The proxy endpoints, /metrics, and /healthz stay open — package clients
+# authenticate to upstreams, not to the farm. ${ENV} is expanded, so the
+# secret can stay out of the file.
+# auth:
+#   token: ${THEFARM_TOKEN}
+
 # Air-gapped operation: serve only what was imported from a bundle
 # (`thefarm import`). Cached content never expires, misses fail fast instead
 # of dialing upstreams, and the OSV scanner stays off (imported findings

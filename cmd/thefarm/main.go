@@ -255,7 +255,10 @@ func run(log *slog.Logger, configPath, listenOverride, policyOverride string) er
 	adapters := []core.ProtocolAdapter{
 		oci.New(), npm.New(), helmrepo.New(), pypi.New(), gomod.New(), crates.New(), generic.New(),
 	}
-	handler := server.New(services, adapters, kubeid.New(ctx, log))
+	handler := server.New(services, adapters, kubeid.New(ctx, log), cfg.Auth.Token)
+	if cfg.Auth.Token != "" {
+		log.Info("bearer-token auth enabled for /api/v1 and /mcp")
+	}
 
 	// SIGHUP reloads policy; a bad file keeps the previous rules.
 	hup := make(chan os.Signal, 1)

@@ -111,6 +111,26 @@ function applyFilters(view, items) {
   return items;
 }
 
+function authHeaders() {
+  let t = null;
+  try { t = localStorage.getItem('thefarm-token'); } catch (e) {}
+  return t ? { 'Authorization': 'Bearer ' + t } : {};
+}
+
+// apiFetch adds the farm's bearer token when one is set; on a 401 it asks
+// once, remembers the answer, and retries.
+async function apiFetch(path) {
+  let res = await fetch(path, { headers: authHeaders() });
+  if (res.status === 401) {
+    const t = prompt('This farm requires an API token (auth.token):');
+    if (t) {
+      try { localStorage.setItem('thefarm-token', t.trim()); } catch (e) {}
+      res = await fetch(path, { headers: authHeaders() });
+    }
+  }
+  return res;
+}
+
 async function load(view) {
   verdictFilter.hidden = view !== 'decisions';
   severityFilter.hidden = view !== 'vulns';
@@ -120,7 +140,7 @@ async function load(view) {
     if ((view === 'artifacts' || view === 'vulns') && typeFilter.value) params.set('type', typeFilter.value);
     if (view === 'vulns' && severityFilter.value) params.set('severity', severityFilter.value);
     const qs = params.toString();
-    const res = await fetch('/api/v1/' + view + (qs ? '?' + qs : ''));
+    const res = await apiFetch('/api/v1/' + view + (qs ? '?' + qs : ''));
     items = (await res.json()).items || [];
   } catch (e) {
     content.innerHTML = '<p class="empty">Failed to load: ' + esc(e.message) + '</p>';

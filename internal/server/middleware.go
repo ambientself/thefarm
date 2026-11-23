@@ -2,6 +2,7 @@ package server
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"log/slog"
 	"net"
@@ -36,6 +37,25 @@ func clientIdentity(resolver kubeid.Resolver) func(http.Handler) http.Handler {
 			ci := core.ClientIdentity{IP: ip}
 			ci.Pod, ci.Namespace = resolver.Resolve(ip)
 			next.ServeHTTP(w, r.WithContext(core.WithClient(r.Context(), ci)))
+		})
+	}
+}
+
+// requireBearer guards the management surface (/api/v1, /mcp) with a static
+// bearer token. The proxy endpoints stay open: package clients authenticate
+// to upstreams, not to the farm, and network policy fences who can reach it.
+func requireBearer(token string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+			if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
+				w.Header().Set("WWW-Authenticate", `Bearer realm="thefarm"`)
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnauthorized)
+				w.Write([]byte(`{"error":"missing or invalid bearer token"}`))
+				return
+			}
+			next.ServeHTTP(w, r)
 		})
 	}
 }

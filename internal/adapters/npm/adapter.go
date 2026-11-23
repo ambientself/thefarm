@@ -21,6 +21,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/opencontainers/go-digest"
 
+	"github.com/ambientself/thefarm/internal/adapters/adapterutil"
 	"github.com/ambientself/thefarm/internal/core"
 	"github.com/ambientself/thefarm/internal/core/meta"
 )
@@ -527,24 +528,16 @@ func versionFromFile(name, file string) string {
 
 // --- errors ---
 
-var errNotFound = fmt.Errorf("not found upstream")
+var errNotFound = adapterutil.ErrNotFound
 
 func (a *Adapter) upstreamError(w http.ResponseWriter, hostkey, name string, err error) {
-	if err == errNotFound {
-		a.writeError(w, http.StatusNotFound, fmt.Sprintf("package %s not found on %s", name, hostkey))
-		return
-	}
-	a.s.Log.Error("npm upstream error", "host", hostkey, "name", name, "err", err)
-	a.writeError(w, http.StatusBadGateway, fmt.Sprintf("upstream %s unavailable", hostkey))
+	adapterutil.UpstreamError(a.s.Log, w, "npm", hostkey, "package "+name, err)
 }
 
 func (a *Adapter) internalError(w http.ResponseWriter, what string, err error) {
-	a.s.Log.Error("npm internal error", "what", what, "err", err)
-	a.writeError(w, http.StatusInternalServerError, "internal error")
+	adapterutil.InternalError(a.s.Log, w, "npm", what, err)
 }
 
 func (a *Adapter) writeError(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	adapterutil.WriteError(w, status, msg)
 }

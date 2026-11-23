@@ -5,6 +5,16 @@ only ever arrive under a new prefix (`/api/v2`), so automation and AI agents
 can build on v1. All responses are `{"items": [...]}`; errors are
 `{"error": "..."}` with a non-200 status. Timestamps are Unix seconds.
 
+## Authentication
+
+Off by default. Setting `auth.token` in the config (environment-expanded, so
+`token: ${THEFARM_TOKEN}` keeps the secret out of the file) puts `/api/v1`
+and `/mcp` behind `Authorization: Bearer <token>`; requests without it get a
+401. The embedded UI asks for the token once and keeps it in the browser.
+The proxy endpoints, `/metrics`, and `/healthz` are always open: package
+clients authenticate to upstreams, not to the farm, and scrapers and probes
+need no secret.
+
 ## GET /api/v1/artifacts
 
 The inventory: one row per (artifact, version) the farm has served.
@@ -109,8 +119,9 @@ Tools (all read-only):
 | `get_policy` | the live policy YAML |
 | `store_usage` | cache totals and artifact counts per type |
 
-Like `/api/v1`, the endpoint is unauthenticated today — expose it only where
-the farm itself is reachable.
+Like `/api/v1`, the endpoint honors `auth.token` (see Authentication above);
+without one configured it is open, so expose it only where the farm itself
+is reachable.
 
 ## Health
 

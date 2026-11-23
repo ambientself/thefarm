@@ -16,5 +16,13 @@ func Handler() http.Handler {
 	if err != nil {
 		panic(err)
 	}
-	return http.StripPrefix("/ui/", http.FileServer(http.FS(sub)))
+	files := http.StripPrefix("/ui/", http.FileServer(http.FS(sub)))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/ui" {
+			// Bare /ui would miss the StripPrefix and 404.
+			http.Redirect(w, r, "/ui/", http.StatusMovedPermanently)
+			return
+		}
+		files.ServeHTTP(w, r)
+	})
 }

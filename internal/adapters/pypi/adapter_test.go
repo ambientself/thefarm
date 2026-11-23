@@ -139,7 +139,7 @@ func newFarm(t *testing.T) *farm {
 		}), log),
 		Flight: &singleflight.Group{}, Log: log, Config: config.Default(),
 	}
-	handler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{})
+	handler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{}, "")
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	return &farm{srv: srv, db: db, fake: fake}

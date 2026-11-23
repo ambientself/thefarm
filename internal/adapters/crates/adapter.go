@@ -30,6 +30,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/opencontainers/go-digest"
 
+	"github.com/ambientself/thefarm/internal/adapters/adapterutil"
 	"github.com/ambientself/thefarm/internal/core"
 	"github.com/ambientself/thefarm/internal/core/meta"
 )
@@ -496,24 +497,16 @@ func (a *Adapter) readBlob(ctx context.Context, dgst string) ([]byte, error) {
 
 // --- errors ---
 
-var errNotFound = fmt.Errorf("not found upstream")
+var errNotFound = adapterutil.ErrNotFound
 
 func (a *Adapter) upstreamError(w http.ResponseWriter, hostkey, what string, err error) {
-	if err == errNotFound {
-		a.writeError(w, http.StatusNotFound, fmt.Sprintf("%s not found on %s", what, hostkey))
-		return
-	}
-	a.s.Log.Error("crates upstream error", "host", hostkey, "what", what, "err", err)
-	a.writeError(w, http.StatusBadGateway, fmt.Sprintf("upstream %s unavailable", hostkey))
+	adapterutil.UpstreamError(a.s.Log, w, "crates", hostkey, what, err)
 }
 
 func (a *Adapter) internalError(w http.ResponseWriter, what string, err error) {
-	a.s.Log.Error("crates internal error", "what", what, "err", err)
-	a.writeError(w, http.StatusInternalServerError, "internal error")
+	adapterutil.InternalError(a.s.Log, w, "crates", what, err)
 }
 
 func (a *Adapter) writeError(w http.ResponseWriter, status int, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	adapterutil.WriteError(w, status, msg)
 }

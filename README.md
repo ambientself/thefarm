@@ -245,6 +245,10 @@ layers included) before exporting.
 `/api/v1` is a stable, versioned JSON surface meant for automation and AI
 agents as well as humans, and `/mcp` serves the same data (plus a policy
 dry-run) over the Model Context Protocol — see [docs/api.md](docs/api.md).
+Set `auth.token` (environment-expanded: `token: ${THEFARM_TOKEN}`) to put
+both behind bearer-token auth; the proxy endpoints, `/metrics`, and
+`/healthz` always stay open, since package clients authenticate to
+upstreams, not to the farm.
 
 ## Architecture (short version)
 

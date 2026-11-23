@@ -111,6 +111,15 @@ type VulnScanConfig struct {
 // On reports whether scanning is enabled.
 func (v VulnScanConfig) On() bool { return v.Enabled == nil || *v.Enabled }
 
+// AuthConfig guards the management surface. When Token is set, /api/v1 and
+// /mcp require "Authorization: Bearer <token>"; the proxy endpoints that
+// package clients hit, /metrics, and /healthz stay open. The value is
+// environment-expanded (${THEFARM_TOKEN}), so the secret stays out of the
+// file.
+type AuthConfig struct {
+	Token string `yaml:"token"`
+}
+
 // UpstreamConfig configures one upstream host key. In YAML it is either a
 // bare string (a base-URL override, the pre-M6 form) or a mapping with url
 // and credentials. Username/password values are environment-expanded
@@ -138,6 +147,7 @@ type Config struct {
 	PolicyPath  string                    `yaml:"policy_path"`
 	S3          S3Config                  `yaml:"s3"`
 	TLS         TLSConfig                 `yaml:"tls"`
+	Auth        AuthConfig                `yaml:"auth"`
 	Upstreams   map[string]UpstreamConfig `yaml:"upstreams"` // host key -> override/credentials
 	GC          GCConfig                  `yaml:"gc"`
 	VulnScan    VulnScanConfig            `yaml:"vulnscan"`
@@ -198,6 +208,7 @@ func Load(path string) (*Config, error) {
 	if cfg.VulnScan.OSVURL == "" {
 		cfg.VulnScan.OSVURL = "https://api.osv.dev"
 	}
+	cfg.Auth.Token = os.ExpandEnv(cfg.Auth.Token)
 	for host, up := range cfg.Upstreams {
 		up.Username = os.ExpandEnv(up.Username)
 		up.Password = os.ExpandEnv(up.Password)
