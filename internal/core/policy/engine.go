@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 
 	"gopkg.in/yaml.v3"
@@ -23,6 +24,7 @@ type Engine struct {
 	mu           sync.RWMutex
 	rules        []compiledRule
 	defaultAllow bool
+	exempt       []string // advisory ids/aliases waived for vulns: gating
 	vulns        core.VulnLookup
 }
 
@@ -41,6 +43,7 @@ type evalCtx struct {
 	ctx    context.Context
 	req    core.PolicyRequest
 	lookup core.VulnLookup
+	exempt []string
 	log    *slog.Logger
 
 	looked      bool
@@ -59,7 +62,7 @@ func (ec *evalCtx) worstVuln() (severity, vulnID string) {
 			if ver == "" {
 				ver = ec.req.Digest
 			}
-			sev, id, _, err := ec.lookup.WorstVuln(ec.ctx, ec.req.ArtifactType, ec.req.Upstream, ec.req.Name, ver)
+			sev, id, _, err := ec.lookup.WorstVuln(ec.ctx, ec.req.ArtifactType, ec.req.Upstream, ec.req.Name, ver, ec.exempt)
 			if err != nil {
 				ec.log.Warn("vuln lookup failed; vuln rules fail open", "name", ec.req.Name, "err", err)
 			} else {
@@ -100,14 +103,15 @@ func (e *Engine) Reload() error {
 	if err != nil {
 		return fmt.Errorf("read policy: %w", err)
 	}
-	rules, defaultAllow, err := compile(b)
+	rules, defaultAllow, exempt, err := compile(b)
 	if err != nil {
 		return fmt.Errorf("policy %s: %w", e.path, err)
 	}
 	e.mu.Lock()
-	e.rules, e.defaultAllow = rules, defaultAllow
+	e.rules, e.defaultAllow, e.exempt = rules, defaultAllow, exempt
 	e.mu.Unlock()
-	e.log.Info("policy loaded", "path", e.path, "rules", len(rules), "default_allow", defaultAllow)
+	e.log.Info("policy loaded", "path", e.path, "rules", len(rules),
+		"default_allow", defaultAllow, "exemptions", len(exempt))
 	return nil
 }
 
@@ -116,7 +120,7 @@ func (e *Engine) Reload() error {
 func (e *Engine) Evaluate(ctx context.Context, req core.PolicyRequest) core.Decision {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
-	ec := &evalCtx{ctx: ctx, req: req, lookup: e.vulns, log: e.log}
+	ec := &evalCtx{ctx: ctx, req: req, lookup: e.vulns, exempt: e.exempt, log: e.log}
 	for _, r := range e.rules {
 		if r.match(ec) {
 			reason := r.reason
@@ -135,9 +139,18 @@ func (e *Engine) Evaluate(ctx context.Context, req core.PolicyRequest) core.Deci
 }
 
 type fileYAML struct {
-	Version int        `yaml:"version"`
-	Default string     `yaml:"default"`
-	Rules   []ruleYAML `yaml:"rules"`
+	Version    int             `yaml:"version"`
+	Default    string          `yaml:"default"`
+	Exemptions []exemptionYAML `yaml:"exemptions"`
+	Rules      []ruleYAML      `yaml:"rules"`
+}
+
+// exemptionYAML waives one advisory for vulns: gating, farm-wide. The reason
+// is required: an accepted risk with no written rationale is a future
+// mystery. Findings stay visible in reports; only the gate skips them.
+type exemptionYAML struct {
+	ID     string `yaml:"id"`     // OSV id or CVE alias, case-insensitive
+	Reason string `yaml:"reason"` // why this advisory is waived
 }
 
 type ruleYAML struct {
@@ -147,13 +160,13 @@ type ruleYAML struct {
 	Match  map[string]any `yaml:"match"`
 }
 
-func compile(b []byte) ([]compiledRule, bool, error) {
+func compile(b []byte) ([]compiledRule, bool, []string, error) {
 	var f fileYAML
 	if err := yaml.Unmarshal(b, &f); err != nil {
-		return nil, false, err
+		return nil, false, nil, err
 	}
 	if f.Version != 1 {
-		return nil, false, fmt.Errorf("unsupported policy version %d (want 1)", f.Version)
+		return nil, false, nil, fmt.Errorf("unsupported policy version %d (want 1)", f.Version)
 	}
 	defaultAllow := true
 	switch f.Default {
@@ -161,16 +174,32 @@ func compile(b []byte) ([]compiledRule, bool, error) {
 	case "deny":
 		defaultAllow = false
 	default:
-		return nil, false, fmt.Errorf("default must be allow or deny, got %q", f.Default)
+		return nil, false, nil, fmt.Errorf("default must be allow or deny, got %q", f.Default)
+	}
+	exempt := make([]string, 0, len(f.Exemptions))
+	seenEx := map[string]bool{}
+	for i, x := range f.Exemptions {
+		if x.ID == "" {
+			return nil, false, nil, fmt.Errorf("exemption %d: missing id", i)
+		}
+		if x.Reason == "" {
+			return nil, false, nil, fmt.Errorf("exemption %s: missing reason (say why the risk is accepted)", x.ID)
+		}
+		key := strings.ToUpper(x.ID)
+		if seenEx[key] {
+			return nil, false, nil, fmt.Errorf("duplicate exemption id %q", x.ID)
+		}
+		seenEx[key] = true
+		exempt = append(exempt, x.ID)
 	}
 	seen := map[string]bool{}
 	rules := make([]compiledRule, 0, len(f.Rules))
 	for i, r := range f.Rules {
 		if r.ID == "" {
-			return nil, false, fmt.Errorf("rule %d: missing id", i)
+			return nil, false, nil, fmt.Errorf("rule %d: missing id", i)
 		}
 		if seen[r.ID] {
-			return nil, false, fmt.Errorf("duplicate rule id %q", r.ID)
+			return nil, false, nil, fmt.Errorf("duplicate rule id %q", r.ID)
 		}
 		seen[r.ID] = true
 		var deny bool
@@ -179,13 +208,13 @@ func compile(b []byte) ([]compiledRule, bool, error) {
 			deny = true
 		case "allow":
 		default:
-			return nil, false, fmt.Errorf("rule %s: action must be allow or deny, got %q", r.ID, r.Action)
+			return nil, false, nil, fmt.Errorf("rule %s: action must be allow or deny, got %q", r.ID, r.Action)
 		}
 		m, usesVulns, err := compileMatch(r.Match)
 		if err != nil {
-			return nil, false, fmt.Errorf("rule %s: %w", r.ID, err)
+			return nil, false, nil, fmt.Errorf("rule %s: %w", r.ID, err)
 		}
 		rules = append(rules, compiledRule{id: r.ID, deny: deny, reason: r.Reason, usesVulns: usesVulns, match: m})
 	}
-	return rules, defaultAllow, nil
+	return rules, defaultAllow, exempt, nil
 }

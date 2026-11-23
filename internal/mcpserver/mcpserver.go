@@ -51,7 +51,10 @@ empty result is not a clean bill of health for those.
 Policy rules can gate on findings (vulns: <min severity> in a match block);
 check_policy consults them, so its answer can change as scans land. Unscanned
 versions pass such rules (fail open), so the first pull of a brand-new
-version may succeed and later pulls be denied.`
+version may succeed and later pulls be denied. The policy file can waive
+specific advisories (a top-level exemptions list, visible via get_policy):
+exempted findings still appear in list_vulnerabilities but never gate, so a
+finding in a report does not always mean pulls are blocked.`
 
 // Handler returns the /mcp HTTP handler over the shared services.
 func Handler(s *core.Services) http.Handler {

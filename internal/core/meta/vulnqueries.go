@@ -193,8 +193,10 @@ const versionMatch = `(v.version=?4 OR (?4 != '' AND (v.digest=?4 OR EXISTS(
 
 // WorstVuln implements core.VulnLookup: the highest-severity finding for a
 // (type, upstream, name, version), and whether that version was ever scanned.
-// version may also be an OCI digest; see versionMatch.
-func (d *DB) WorstVuln(ctx context.Context, typ, upstream, name, version string) (severity, vulnID string, scanned bool, err error) {
+// version may also be an OCI digest; see versionMatch. Findings whose id or
+// alias appears in ignore (case-insensitive) are skipped, so an exempted
+// worst finding falls through to the next-worst one.
+func (d *DB) WorstVuln(ctx context.Context, typ, upstream, name, version string, ignore []string) (severity, vulnID string, scanned bool, err error) {
 	err = d.sql.QueryRowContext(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM scan_state s
@@ -205,15 +207,24 @@ func (d *DB) WorstVuln(ctx context.Context, typ, upstream, name, version string)
 	if err != nil {
 		return "", "", false, err
 	}
-	err = d.sql.QueryRowContext(ctx, `
+	q := `
 		SELECT w.severity, w.id
 		FROM version_vulns vv
 		JOIN versions v ON v.id = vv.version_id
 		JOIN artifacts a ON a.id = v.artifact_id
 		JOIN vulns w ON w.id = vv.vuln_id
-		WHERE a.type=?1 AND a.upstream=?2 AND a.name=?3 AND `+versionMatch+`
-		ORDER BY `+severityRank+` DESC, w.cvss_score DESC LIMIT 1`,
-		typ, upstream, name, version).Scan(&severity, &vulnID)
+		WHERE a.type=?1 AND a.upstream=?2 AND a.name=?3 AND ` + versionMatch
+	args := []any{typ, upstream, name, version}
+	for _, ig := range ignore {
+		// Unnumbered placeholders continue after ?4. Aliases are stored
+		// comma-joined, so the alias check is a delimited substring match.
+		q += `
+		  AND NOT (UPPER(w.id) = UPPER(?) OR instr(UPPER(','||w.aliases||','), UPPER(','||?||',')) > 0)`
+		args = append(args, ig, ig)
+	}
+	q += `
+		ORDER BY ` + severityRank + ` DESC, w.cvss_score DESC LIMIT 1`
+	err = d.sql.QueryRowContext(ctx, q, args...).Scan(&severity, &vulnID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", scanned, nil
 	}

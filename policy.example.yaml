@@ -3,6 +3,14 @@
 version: 1
 default: allow
 
+# Waive specific advisories for vulns: gating (disputed CVEs, accepted risks,
+# distro won't-fix noise). The id is an OSV id or any CVE alias, matched
+# case-insensitively; the reason is required. Exempted findings stay visible
+# in reports — only the policy gate skips them.
+# exemptions:
+#   - id: DEBIAN-CVE-2019-1010022
+#     reason: "Disputed; Debian marks it no-fix (glibc stack guard)"
+
 rules:
   # Floating tags are not reproducible; force pinned versions.
   - id: block-floating-latest

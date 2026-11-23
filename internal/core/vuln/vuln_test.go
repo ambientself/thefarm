@@ -278,18 +278,32 @@ func TestWorstVuln(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	sev, id, scanned, err := db.WorstVuln(ctx, "gomod", "proxy.golang.org", "golang.org/x/text", "v0.3.7")
+	sev, id, scanned, err := db.WorstVuln(ctx, "gomod", "proxy.golang.org", "golang.org/x/text", "v0.3.7", nil)
 	if err != nil || sev != "critical" || id != "GO-TEST-TEXT" || !scanned {
 		t.Fatalf("worst vuln: %s %s scanned=%v err=%v", sev, id, scanned, err)
 	}
-	sev, id, scanned, err = db.WorstVuln(ctx, "npm", "registry.npmjs.org", "lodash", "4.17.20")
+	sev, id, scanned, err = db.WorstVuln(ctx, "npm", "registry.npmjs.org", "lodash", "4.17.20", nil)
 	if err != nil || sev != "high" || id != "GHSA-TEST-LODASH" || !scanned {
 		t.Fatalf("worst vuln lodash: %s %s scanned=%v err=%v", sev, id, scanned, err)
 	}
 	// Never-seen version: no findings, not scanned.
-	sev, _, scanned, err = db.WorstVuln(ctx, "npm", "registry.npmjs.org", "lodash", "9.9.9")
+	sev, _, scanned, err = db.WorstVuln(ctx, "npm", "registry.npmjs.org", "lodash", "9.9.9", nil)
 	if err != nil || sev != "" || scanned {
 		t.Fatalf("unseen version: sev=%q scanned=%v err=%v", sev, scanned, err)
+	}
+
+	// Exemptions: ignoring the advisory by id (case-insensitive) or by one
+	// of its CVE aliases drops the finding; the version stays "scanned".
+	for _, ig := range []string{"ghsa-test-lodash", "CVE-2021-23337"} {
+		sev, id, scanned, err := db.WorstVuln(ctx, "npm", "registry.npmjs.org", "lodash", "4.17.20", []string{ig})
+		if err != nil || sev != "" || id != "" || !scanned {
+			t.Fatalf("ignore %q: sev=%q id=%q scanned=%v err=%v", ig, sev, id, scanned, err)
+		}
+	}
+	// Ignoring an unrelated advisory changes nothing.
+	sev, id, _, err = db.WorstVuln(ctx, "npm", "registry.npmjs.org", "lodash", "4.17.20", []string{"CVE-0000-0000"})
+	if err != nil || sev != "high" || id != "GHSA-TEST-LODASH" {
+		t.Fatalf("unrelated ignore: sev=%q id=%q err=%v", sev, id, err)
 	}
 }
 
@@ -391,11 +405,11 @@ func TestSweepImages(t *testing.T) {
 	}
 
 	// Policy lookups hit the same findings by tag and by digest.
-	if sev, id, scanned, err := db.WorstVuln(ctx, "oci", "docker.io", "library/alpine", "3.20"); err != nil ||
+	if sev, id, scanned, err := db.WorstVuln(ctx, "oci", "docker.io", "library/alpine", "3.20", nil); err != nil ||
 		sev != "critical" || id != "CVE-TEST-BUSYBOX" || !scanned {
 		t.Fatalf("worst by tag: %s %s scanned=%v err=%v", sev, id, scanned, err)
 	}
-	if sev, _, scanned, err := db.WorstVuln(ctx, "oci", "docker.io", "library/alpine", manifestDigest.String()); err != nil ||
+	if sev, _, scanned, err := db.WorstVuln(ctx, "oci", "docker.io", "library/alpine", manifestDigest.String(), nil); err != nil ||
 		sev != "critical" || !scanned {
 		t.Fatalf("worst by digest: %s scanned=%v err=%v", sev, scanned, err)
 	}

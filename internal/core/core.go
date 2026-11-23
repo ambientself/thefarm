@@ -98,9 +98,10 @@ type PolicyEngine interface {
 // VulnLookup answers "what is the worst known vulnerability of this version?"
 // for policy rules that gate on findings. severity is "" when there are no
 // findings; scanned is false when the version was never checked against the
-// advisory database. *meta.DB implements it.
+// advisory database. Findings whose OSV id or alias appears in ignore (the
+// policy's exemptions, case-insensitive) do not count. *meta.DB implements it.
 type VulnLookup interface {
-	WorstVuln(ctx context.Context, typ, upstream, name, version string) (severity, vulnID string, scanned bool, err error)
+	WorstVuln(ctx context.Context, typ, upstream, name, version string, ignore []string) (severity, vulnID string, scanned bool, err error)
 }
 
 // PullEvent records one served artifact or blob.

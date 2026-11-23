@@ -57,7 +57,9 @@ section); otherwise they are report-only. Covers `npm`, `pypi`, `gomod`,
 layers — findings on an image carry a `package` field naming the affected
 package inside it); `helm` and `generic` artifacts are not scanned, and
 versions pulled very recently may not be scanned yet (sweeps run on
-`vulnscan.interval`, rescans on `vulnscan.rescan`).
+`vulnscan.interval`, rescans on `vulnscan.rescan`). The policy file may
+exempt specific advisories (see the README); exempted findings still appear
+here — only the policy gate skips them.
 
 Query parameters:
 - `type` — artifact type filter

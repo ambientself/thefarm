@@ -184,6 +184,19 @@ matches versions with a known OSV finding at or above that severity
 For images it gates tag and by-digest manifest pulls alike, on the findings
 extracted from the image's layers.
 
+Specific advisories can be waived — for disputed CVEs, accepted risks, and
+distro won't-fix noise — with a top-level `exemptions` list:
+
+```yaml
+exemptions:
+  - id: DEBIAN-CVE-2019-1010022   # OSV id or any CVE alias, case-insensitive
+    reason: "Disputed; Debian marks it no-fix (glibc stack guard)"
+```
+
+An exempted advisory stops counting for `vulns:` gating farm-wide (the gate
+falls through to the next-worst finding), but stays visible in
+`/api/v1/vulns`, the UI, and MCP reports. The reason is required.
+
 ## API
 
 `/api/v1` is a stable, versioned JSON surface meant for automation and AI

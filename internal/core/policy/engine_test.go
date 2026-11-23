@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/ambientself/thefarm/internal/core"
@@ -109,7 +110,7 @@ func TestLoadErrors(t *testing.T) {
 	}
 	for _, tc := range bad {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, _, err := compile([]byte(tc.body)); err == nil {
+			if _, _, _, err := compile([]byte(tc.body)); err == nil {
 				t.Fatal("expected compile error")
 			}
 		})
@@ -137,17 +138,25 @@ func TestReloadKeepsOldPolicyOnError(t *testing.T) {
 	}
 }
 
-// fakeVulns maps "name@version" -> worst severity/id, counting lookups.
+// fakeVulns maps "name@version" -> worst severity/id, counting lookups and
+// honoring the ignore list the way the real lookup does (id match only).
 type fakeVulns struct {
-	findings map[string][2]string
-	calls    int
+	findings   map[string][2]string
+	calls      int
+	lastIgnore []string
 }
 
-func (f *fakeVulns) WorstVuln(_ context.Context, _, _, name, version string) (string, string, bool, error) {
+func (f *fakeVulns) WorstVuln(_ context.Context, _, _, name, version string, ignore []string) (string, string, bool, error) {
 	f.calls++
+	f.lastIgnore = ignore
 	hit, ok := f.findings[name+"@"+version]
 	if !ok {
 		return "", "", false, nil
+	}
+	for _, ig := range ignore {
+		if strings.EqualFold(ig, hit[1]) {
+			return "", "", true, nil
+		}
 	}
 	return hit[0], hit[1], true, nil
 }
@@ -216,6 +225,56 @@ func TestVulnRules(t *testing.T) {
 	e.Evaluate(ctx, req("npm", "express", "4.19.0", "prod"))
 	if vdb.calls != 1 {
 		t.Fatalf("one evaluate made %d lookups, want 1 (memoized)", vdb.calls)
+	}
+}
+
+func TestVulnExemptions(t *testing.T) {
+	const policy = `
+version: 1
+default: allow
+exemptions:
+  - id: GHSA-XVCH
+    reason: "Disputed upstream; not reachable in our usage"
+rules:
+  - id: block-vulnerable
+    action: deny
+    reason: "Known vulnerability"
+    match: { type: npm, vulns: high }
+`
+	ctx := context.Background()
+	e := newTestEngine(t, policy)
+	vdb := &fakeVulns{findings: map[string][2]string{
+		"minimist@1.2.5": {"critical", "GHSA-XVCH"},
+		"left-pad@1.3.0": {"critical", "GHSA-OTHER"},
+	}}
+	e.SetVulnLookup(vdb)
+	req := func(name, version string) core.PolicyRequest {
+		return core.PolicyRequest{ArtifactType: "npm", Upstream: "registry.npmjs.org", Name: name, Version: version}
+	}
+
+	// The exempted advisory no longer gates; the exemption list reaches the
+	// lookup so the real store can fall through to the next-worst finding.
+	if dec := e.Evaluate(ctx, req("minimist", "1.2.5")); !dec.Allow {
+		t.Fatalf("exempted advisory still denied: %+v", dec)
+	}
+	if len(vdb.lastIgnore) != 1 || vdb.lastIgnore[0] != "GHSA-XVCH" {
+		t.Fatalf("ignore list not passed to lookup: %v", vdb.lastIgnore)
+	}
+	// A non-exempted advisory still denies.
+	if dec := e.Evaluate(ctx, req("left-pad", "1.3.0")); dec.Allow || dec.RuleID != "block-vulnerable" {
+		t.Fatalf("non-exempted advisory not denied: %+v", dec)
+	}
+}
+
+func TestExemptionValidation(t *testing.T) {
+	for name, policy := range map[string]string{
+		"missing reason": "version: 1\nexemptions:\n  - id: CVE-2024-1\n",
+		"missing id":     "version: 1\nexemptions:\n  - reason: why\n",
+		"duplicate":      "version: 1\nexemptions:\n  - {id: CVE-2024-1, reason: a}\n  - {id: cve-2024-1, reason: b}\n",
+	} {
+		if _, _, _, err := compile([]byte(policy)); err == nil {
+			t.Errorf("%s: compile succeeded, want error", name)
+		}
 	}
 }
 
