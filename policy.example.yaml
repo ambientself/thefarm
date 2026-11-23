@@ -28,3 +28,14 @@ rules:
   #     type: npm
   #     name: lodash
   #     version: "semver:<4.17.21"
+
+  # Example: gate pulls on the OSV scan — denies any package version with a
+  # known finding at or above the given severity (critical/high/medium/low/
+  # any). Fail-open: a never-scanned version passes its first pull, then the
+  # scan kick closes the window within seconds. The deny names the advisory.
+  # - id: block-vulnerable
+  #   action: deny
+  #   reason: "Known vulnerability"
+  #   match:
+  #     type: [npm, pypi, gomod, crates]
+  #     vulns: high

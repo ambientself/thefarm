@@ -50,8 +50,9 @@ version; `limit` caps rows (default 200, cap 1000).
 ## GET /api/v1/vulns
 
 Known vulnerabilities (from [OSV.dev](https://osv.dev)) affecting package
-versions in the inventory, most severe first. Report-only: findings never
-block a pull. Covers `npm`, `pypi`, `gomod`, and `crates`; `oci`, `helm`, and
+versions in the inventory, most severe first. Findings block pulls only when
+the policy says so (a `vulns: <severity>` rule — see the README's policy
+section); otherwise they are report-only. Covers `npm`, `pypi`, `gomod`, and `crates`; `oci`, `helm`, and
 `generic` artifacts are not scanned, and versions pulled very recently may not
 be scanned yet (sweeps run on `vulnscan.interval`, rescans on
 `vulnscan.rescan`).
@@ -82,7 +83,7 @@ Tools (all read-only):
 | `list_artifacts` | what the cluster actually pulls (type/query/limit filters) |
 | `list_pulls` | recent pulls with cache outcome and client identity |
 | `list_policy_decisions` | recent verdicts per rule (`denied_only` filter) |
-| `check_policy` | dry-run: would this type/upstream/name/version be allowed, and which rule decides? Nothing is fetched or recorded. |
+| `check_policy` | dry-run: would this type/upstream/name/version be allowed, and which rule decides? Nothing is fetched or recorded. Vuln-aware: `vulns:` rules consult the findings, so a denied answer may name an advisory. |
 | `list_vulnerabilities` | OSV findings over the inventory (type / min_severity / query filters) |
 | `get_policy` | the live policy YAML |
 | `store_usage` | cache totals and artifact counts per type |

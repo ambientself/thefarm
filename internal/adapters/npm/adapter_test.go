@@ -124,6 +124,10 @@ rules:
     action: deny
     reason: "CVE"
     match: { type: npm, name: lodash, version: "semver:<4.17.21" }
+  - id: block-vulnerable
+    action: deny
+    reason: "Known vulnerability"
+    match: { type: npm, vulns: critical }
 `
 
 type farm struct {
@@ -149,6 +153,7 @@ func newFarm(t *testing.T) *farm {
 	if err != nil {
 		t.Fatal(err)
 	}
+	engine.SetVulnLookup(db) // as main wires it
 	store := cas.NewMem()
 	host := fake.srv.Listener.Addr().String()
 	services := &core.Services{
@@ -327,4 +332,45 @@ func TestDigestFromIntegrity(t *testing.T) {
 		t.Fatal("sha1 must not produce a digest")
 	}
 	_ = fmt.Sprintf("%s", d)
+}
+
+// TestVulnGate: the first pull of a version passes (nothing known yet); once
+// the scanner has recorded a critical finding for it, the next pull is denied
+// with the advisory in npm's own error output.
+func TestVulnGate(t *testing.T) {
+	f := newFarm(t)
+	ctx := context.Background()
+
+	get(t, f.srv.URL+"/npm/fake.npm/left-pad", nil)
+	res, _ := get(t, f.srv.URL+"/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("first pull: status %d", res.StatusCode)
+	}
+
+	// What a scanner sweep would have recorded.
+	artID, _ := f.db.UpsertArtifact(ctx, "npm", "fake.npm", "left-pad")
+	verID, _ := f.db.UpsertVersion(ctx, artID, "1.3.0", "sha256:seed", 1)
+	if err := f.db.UpsertVuln(ctx, meta.VulnRecord{
+		ID: "GHSA-GATE", Severity: "critical", CVSSScore: 9.8, Modified: "m1"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetVersionVulns(ctx, verID, []meta.VersionVuln{{VulnID: "GHSA-GATE", FixedVersion: "1.3.1"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, body := get(t, f.srv.URL+"/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz", nil)
+	if res.StatusCode != http.StatusForbidden {
+		t.Fatalf("gated pull: status %d (%s)", res.StatusCode, body)
+	}
+	for _, want := range []string{"block-vulnerable", "GHSA-GATE", "critical"} {
+		if !bytes.Contains(body, []byte(want)) {
+			t.Fatalf("deny body missing %q: %s", want, body)
+		}
+	}
+
+	// The packument (no version) still serves: resolution works, the
+	// vulnerable tarball itself is what's blocked.
+	if res, _ := get(t, f.srv.URL+"/npm/fake.npm/left-pad", nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("packument after gate: status %d", res.StatusCode)
+	}
 }

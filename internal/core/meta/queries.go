@@ -27,14 +27,27 @@ func (d *DB) UpsertArtifact(ctx context.Context, typ, upstream, name string) (in
 // UpsertVersion returns the id of the (artifact, version, digest) row.
 func (d *DB) UpsertVersion(ctx context.Context, artifactID int64, version, dgst string, size int64) (int64, error) {
 	d.mu.Lock()
-	defer d.mu.Unlock()
+	hook := d.versionHook
 	t := now()
 	var id int64
 	err := d.sql.QueryRowContext(ctx, `
 		INSERT INTO versions(artifact_id, version, digest, size, first_seen, last_pulled) VALUES(?,?,?,?,?,?)
 		ON CONFLICT(artifact_id, version, digest) DO UPDATE SET size=excluded.size
 		RETURNING id`, artifactID, version, dgst, size, t, t).Scan(&id)
+	d.mu.Unlock()
+	if err == nil && hook != nil {
+		hook() // must be non-blocking (the vuln scanner's Kick is)
+	}
 	return id, err
+}
+
+// SetVersionHook registers a non-blocking callback fired after every version
+// upsert — the seam that lets new versions nudge the vulnerability scanner
+// without the adapters knowing about it. Call before serving starts.
+func (d *DB) SetVersionHook(fn func()) {
+	d.mu.Lock()
+	d.versionHook = fn
+	d.mu.Unlock()
 }
 
 // --- blobs ---

@@ -136,3 +136,112 @@ func TestReloadKeepsOldPolicyOnError(t *testing.T) {
 		t.Fatal("previous default-deny policy should still be active")
 	}
 }
+
+// fakeVulns maps "name@version" -> worst severity/id, counting lookups.
+type fakeVulns struct {
+	findings map[string][2]string
+	calls    int
+}
+
+func (f *fakeVulns) WorstVuln(_ context.Context, _, _, name, version string) (string, string, bool, error) {
+	f.calls++
+	hit, ok := f.findings[name+"@"+version]
+	if !ok {
+		return "", "", false, nil
+	}
+	return hit[0], hit[1], true, nil
+}
+
+const vulnPolicy = `
+version: 1
+default: allow
+rules:
+  - id: block-vulnerable
+    action: deny
+    reason: "Known vulnerability"
+    match: { type: [npm, pypi, gomod, crates], vulns: high }
+  - id: block-any-finding-in-prod
+    action: deny
+    match: { type: npm, client: { namespace: prod }, vulns: any }
+`
+
+func TestVulnRules(t *testing.T) {
+	ctx := context.Background()
+	e := newTestEngine(t, vulnPolicy)
+	vdb := &fakeVulns{findings: map[string][2]string{
+		"minimist@1.2.5":  {"critical", "GHSA-XVCH"},
+		"left-pad@1.3.0":  {"medium", "GHSA-MED"},
+		"weird-pkg@0.0.1": {"unknown", "OSV-UNK"},
+	}}
+	e.SetVulnLookup(vdb)
+
+	req := func(typ, name, version, ns string) core.PolicyRequest {
+		return core.PolicyRequest{ArtifactType: typ, Upstream: "registry.npmjs.org", Name: name,
+			Version: version, Client: core.ClientIdentity{Namespace: ns}}
+	}
+
+	// Critical finding >= high: denied, reason names the advisory.
+	dec := e.Evaluate(ctx, req("npm", "minimist", "1.2.5", ""))
+	if dec.Allow || dec.RuleID != "block-vulnerable" {
+		t.Fatalf("critical not denied: %+v", dec)
+	}
+	if want := "Known vulnerability (GHSA-XVCH, critical)"; dec.Reason != want {
+		t.Fatalf("reason %q, want %q", dec.Reason, want)
+	}
+
+	// Medium finding: below high, not matched by rule 1; rule 2 needs ns=prod.
+	if dec := e.Evaluate(ctx, req("npm", "left-pad", "1.3.0", "ci")); !dec.Allow {
+		t.Fatalf("medium denied: %+v", dec)
+	}
+	// ...but any finding from prod is denied, unknown severity included.
+	if dec := e.Evaluate(ctx, req("npm", "left-pad", "1.3.0", "prod")); dec.Allow || dec.RuleID != "block-any-finding-in-prod" {
+		t.Fatalf("prod medium not denied: %+v", dec)
+	}
+	if dec := e.Evaluate(ctx, req("npm", "weird-pkg", "0.0.1", "prod")); dec.Allow {
+		t.Fatalf("prod unknown-severity not denied: %+v", dec)
+	}
+
+	// Clean/unscanned versions pass (fail open).
+	if dec := e.Evaluate(ctx, req("npm", "express", "4.19.0", "prod")); !dec.Allow {
+		t.Fatalf("clean denied: %+v", dec)
+	}
+
+	// Lazy: a non-matching artifact type never triggers a lookup, and one
+	// Evaluate makes at most one lookup even with two vulns rules.
+	vdb.calls = 0
+	e.Evaluate(ctx, req("oci", "library/nginx", "1.25", "prod"))
+	if vdb.calls != 0 {
+		t.Fatalf("oci request hit the vuln lookup %d times", vdb.calls)
+	}
+	e.Evaluate(ctx, req("npm", "express", "4.19.0", "prod"))
+	if vdb.calls != 1 {
+		t.Fatalf("one evaluate made %d lookups, want 1 (memoized)", vdb.calls)
+	}
+}
+
+func TestVulnRuleWithoutLookup(t *testing.T) {
+	e := newTestEngine(t, vulnPolicy) // no SetVulnLookup
+	dec := e.Evaluate(context.Background(), core.PolicyRequest{
+		ArtifactType: "npm", Upstream: "registry.npmjs.org", Name: "minimist", Version: "1.2.5"})
+	if !dec.Allow {
+		t.Fatalf("vulns rule matched without a lookup: %+v", dec)
+	}
+}
+
+func TestVulnRuleBadSeverity(t *testing.T) {
+	_, err := New("", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "p.yaml")
+	os.WriteFile(path, []byte(`
+version: 1
+rules:
+  - id: bad
+    action: deny
+    match: { vulns: catastrophic }
+`), 0o644)
+	if _, err := New(path, slog.New(slog.NewTextHandler(os.Stderr, nil))); err == nil {
+		t.Fatal("bad vulns bucket accepted")
+	}
+}

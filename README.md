@@ -79,9 +79,17 @@ Working end to end today:
   periodically — the inventory *is* the SBOM, so there are no agents or
   lockfile scans. Findings (severity, CVSS, CVE aliases, the fixed version)
   surface in `/api/v1/vulns`, the UI, the `list_vulnerabilities` MCP tool,
-  and `/metrics`. Report-only: findings never block a pull. Container
-  images/Helm charts/generic artifacts are not scanned (no package-level
-  identity without SBOM extraction — a later milestone).
+  and `/metrics`. Container images/Helm charts/generic artifacts are not
+  scanned (no package-level identity without SBOM extraction — a later
+  milestone).
+- **Policy over findings**: a rule can gate pulls on the scan results —
+  `match: { vulns: high }` denies any version with a known finding at or
+  above that severity, and the client's error names the advisory
+  (`Known vulnerability (GHSA-xvch-5gv4-984h, critical)`). Fail-open by
+  design: an unscanned version passes, so the *first* pull of a brand-new
+  version slips through (the cache must not depend on OSV availability),
+  but recording it kicks the scanner, so the window is seconds — the
+  second pull is denied.
 
 Plus policy enforcement, the inventory API, and the UI across all of them.
 See the roadmap at the bottom.
@@ -152,10 +160,16 @@ rules:
   - id: kill-bad-lodash
     action: deny
     match: { type: npm, name: lodash, version: "semver:<4.17.21" }
+  - id: block-vulnerable
+    action: deny
+    reason: "Known vulnerability"
+    match: { type: [npm, pypi, gomod, crates], vulns: high }
 ```
 
 Values are exact strings, `**` globs, lists (OR), `{not: ...}`, or
-`semver:<constraint>` for versions.
+`semver:<constraint>` for versions. `vulns: <critical|high|medium|low|any>`
+matches versions with a known OSV finding at or above that severity
+(unscanned versions never match — see the vulnerability scanning bullet).
 
 ## API
 
@@ -186,5 +200,5 @@ serve path.
   CAS/metadata drift recovery~~ ✓
 - ~~MCP server over the API~~ ✓
 - ~~Vulnerability scanning over the inventory (OSV.dev)~~ ✓
-- Later: image-content scanning (SBOM extraction), policy rules over vuln
-  findings, air-gap export/import
+- ~~Policy rules over vuln findings (`vulns: high`)~~ ✓
+- Later: image-content scanning (SBOM extraction), air-gap export/import

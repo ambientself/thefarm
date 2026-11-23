@@ -54,23 +54,27 @@ const batchSize = 500
 
 // Scanner periodically checks inventory versions against OSV.
 type Scanner struct {
-	db       *meta.DB
-	log      *slog.Logger
-	client   *http.Client
-	baseURL  string
-	interval time.Duration
-	rescan   time.Duration
+	db        *meta.DB
+	log       *slog.Logger
+	client    *http.Client
+	baseURL   string
+	interval  time.Duration
+	rescan    time.Duration
+	kick      chan struct{}
+	kickDelay time.Duration // settle time after a kick before sweeping
 }
 
 // New builds a scanner from config, applying defaults for zero values.
 func New(db *meta.DB, log *slog.Logger, cfg config.VulnScanConfig) *Scanner {
 	s := &Scanner{
-		db:       db,
-		log:      log,
-		client:   &http.Client{Timeout: 30 * time.Second},
-		baseURL:  strings.TrimSuffix(cfg.OSVURL, "/"),
-		interval: cfg.Interval,
-		rescan:   cfg.Rescan,
+		db:        db,
+		log:       log,
+		client:    &http.Client{Timeout: 30 * time.Second},
+		baseURL:   strings.TrimSuffix(cfg.OSVURL, "/"),
+		interval:  cfg.Interval,
+		rescan:    cfg.Rescan,
+		kick:      make(chan struct{}, 1),
+		kickDelay: 2 * time.Second,
 	}
 	if s.baseURL == "" {
 		s.baseURL = "https://api.osv.dev"
@@ -84,9 +88,20 @@ func New(db *meta.DB, log *slog.Logger, cfg config.VulnScanConfig) *Scanner {
 	return s
 }
 
-// Run sweeps once at startup and then on the configured interval until ctx is
-// done. Rescans on the cadence matter: advisories are published for versions
-// the farm served long ago.
+// Kick asks for a sweep soon (non-blocking; kicks coalesce). The version
+// hook calls it on every upsert so a newly pulled version is scanned within
+// seconds instead of waiting out the interval — that is what keeps the
+// fail-open window of vulns: policy rules to roughly one pull.
+func (s *Scanner) Kick() {
+	select {
+	case s.kick <- struct{}{}:
+	default:
+	}
+}
+
+// Run sweeps once at startup and then on the configured interval — or sooner
+// when kicked — until ctx is done. Rescans on the cadence matter: advisories
+// are published for versions the farm served long ago.
 func (s *Scanner) Run(ctx context.Context) {
 	s.log.Info("vuln scanner running", "osv", s.baseURL, "interval", s.interval, "rescan", s.rescan)
 	t := time.NewTicker(s.interval)
@@ -101,6 +116,20 @@ func (s *Scanner) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+		case <-s.kick:
+			// Let the burst of upserts from one install settle, absorbing
+			// further kicks, then sweep once for all of them.
+			settle := time.After(s.kickDelay)
+		drain:
+			for {
+				select {
+				case <-ctx.Done():
+					return
+				case <-s.kick:
+				case <-settle:
+					break drain
+				}
+			}
 		}
 	}
 }

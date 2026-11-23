@@ -176,6 +176,34 @@ func (d *DB) ListVulnFindings(ctx context.Context, typ, minSeverity, q string, l
 	return out, rows.Err()
 }
 
+// WorstVuln implements core.VulnLookup: the highest-severity finding for a
+// (type, upstream, name, version), and whether that version was ever scanned.
+func (d *DB) WorstVuln(ctx context.Context, typ, upstream, name, version string) (severity, vulnID string, scanned bool, err error) {
+	err = d.sql.QueryRowContext(ctx, `
+		SELECT EXISTS(
+			SELECT 1 FROM scan_state s
+			JOIN versions v ON v.id = s.version_id
+			JOIN artifacts a ON a.id = v.artifact_id
+			WHERE a.type=?1 AND a.upstream=?2 AND a.name=?3 AND v.version=?4)`,
+		typ, upstream, name, version).Scan(&scanned)
+	if err != nil {
+		return "", "", false, err
+	}
+	err = d.sql.QueryRowContext(ctx, `
+		SELECT w.severity, w.id
+		FROM version_vulns vv
+		JOIN versions v ON v.id = vv.version_id
+		JOIN artifacts a ON a.id = v.artifact_id
+		JOIN vulns w ON w.id = vv.vuln_id
+		WHERE a.type=?1 AND a.upstream=?2 AND a.name=?3 AND v.version=?4
+		ORDER BY `+severityRank+` DESC, w.cvss_score DESC LIMIT 1`,
+		typ, upstream, name, version).Scan(&severity, &vulnID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", scanned, nil
+	}
+	return severity, vulnID, scanned, err
+}
+
 // VulnSeverityCounts returns the number of findings per severity bucket.
 func (d *DB) VulnSeverityCounts(ctx context.Context) (map[string]int64, error) {
 	rows, err := d.sql.QueryContext(ctx, `

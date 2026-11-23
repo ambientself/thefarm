@@ -25,6 +25,8 @@ var migrationsFS embed.FS
 type DB struct {
 	sql *sql.DB
 	mu  sync.Mutex
+
+	versionHook func() // optional; fired after every version upsert
 }
 
 // Open opens (creating if needed) the database at path and applies migrations.

@@ -10,69 +10,89 @@ import (
 	"github.com/ambientself/thefarm/internal/core"
 )
 
+// severityOrder ranks vuln severity buckets for vulns: rules ("any" = 0
+// matches every finding, unknown-severity ones included).
+var severityOrder = map[string]int{"any": 0, "unknown": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
+
 // A match block is a map of field -> value. Every present field must match
 // (absent field = wildcard). String-ish values accept: an exact string, a
 // doublestar glob, a list (OR), or {not: <any of those>}. The version field
-// additionally accepts "semver:<constraint>".
-func compileMatch(m map[string]any) (func(core.PolicyRequest) bool, error) {
+// additionally accepts "semver:<constraint>". The vulns field takes a minimum
+// severity bucket (critical/high/medium/low/any) and matches when the version
+// has a known finding at or above it.
+func compileMatch(m map[string]any) (func(*evalCtx) bool, bool, error) {
 	if len(m) == 0 {
-		return nil, fmt.Errorf("match block is empty (a rule matching everything must say so with a wildcard)")
+		return nil, false, fmt.Errorf("match block is empty (a rule matching everything must say so with a wildcard)")
 	}
-	var preds []func(core.PolicyRequest) bool
+	var preds []func(*evalCtx) bool
+	var vulnPred func(*evalCtx) bool // appended last: static fields gate the lookup
 	for field, raw := range m {
 		switch field {
 		case "type", "upstream", "name", "digest":
 			sm, err := compileString(raw)
 			if err != nil {
-				return nil, fmt.Errorf("%s: %w", field, err)
+				return nil, false, fmt.Errorf("%s: %w", field, err)
 			}
 			f := field
-			preds = append(preds, func(r core.PolicyRequest) bool { return sm(fieldValue(r, f)) })
+			preds = append(preds, func(ec *evalCtx) bool { return sm(fieldValue(ec.req, f)) })
 		case "version":
 			vm, err := compileVersion(raw)
 			if err != nil {
-				return nil, fmt.Errorf("version: %w", err)
+				return nil, false, fmt.Errorf("version: %w", err)
 			}
-			preds = append(preds, func(r core.PolicyRequest) bool { return vm(r.Version) })
+			preds = append(preds, func(ec *evalCtx) bool { return vm(ec.req.Version) })
+		case "vulns":
+			s, ok := raw.(string)
+			min, known := severityOrder[s]
+			if !ok || !known || s == "unknown" {
+				return nil, false, fmt.Errorf("vulns: want a minimum severity (critical, high, medium, low, or any), got %v", raw)
+			}
+			vulnPred = func(ec *evalCtx) bool {
+				sev, _ := ec.worstVuln()
+				return sev != "" && severityOrder[sev] >= min
+			}
 		case "client":
 			cm, ok := raw.(map[string]any)
 			if !ok {
-				return nil, fmt.Errorf("client: expected a map with namespace/pod/ip")
+				return nil, false, fmt.Errorf("client: expected a map with namespace/pod/ip")
 			}
 			for cf, craw := range cm {
 				switch cf {
 				case "namespace", "pod", "ip":
 				default:
-					return nil, fmt.Errorf("client: unknown field %q", cf)
+					return nil, false, fmt.Errorf("client: unknown field %q", cf)
 				}
 				sm, err := compileString(craw)
 				if err != nil {
-					return nil, fmt.Errorf("client.%s: %w", cf, err)
+					return nil, false, fmt.Errorf("client.%s: %w", cf, err)
 				}
 				cf := cf
-				preds = append(preds, func(r core.PolicyRequest) bool {
+				preds = append(preds, func(ec *evalCtx) bool {
 					switch cf {
 					case "namespace":
-						return sm(r.Client.Namespace)
+						return sm(ec.req.Client.Namespace)
 					case "pod":
-						return sm(r.Client.Pod)
+						return sm(ec.req.Client.Pod)
 					default:
-						return sm(r.Client.IP)
+						return sm(ec.req.Client.IP)
 					}
 				})
 			}
 		default:
-			return nil, fmt.Errorf("unknown match field %q", field)
+			return nil, false, fmt.Errorf("unknown match field %q", field)
 		}
 	}
-	return func(r core.PolicyRequest) bool {
+	if vulnPred != nil {
+		preds = append(preds, vulnPred)
+	}
+	return func(ec *evalCtx) bool {
 		for _, p := range preds {
-			if !p(r) {
+			if !p(ec) {
 				return false
 			}
 		}
 		return true
-	}, nil
+	}, vulnPred != nil, nil
 }
 
 func fieldValue(r core.PolicyRequest, field string) string {

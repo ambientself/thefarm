@@ -240,3 +240,64 @@ func TestSweepOSVDown(t *testing.T) {
 		t.Fatalf("version not still due: %v (%v)", refs, err)
 	}
 }
+
+func TestWorstVuln(t *testing.T) {
+	ctx := context.Background()
+	db, err := meta.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	seedVersion(t, db, "npm", "registry.npmjs.org", "lodash", "4.17.20")
+	seedVersion(t, db, "gomod", "proxy.golang.org", "golang.org/x/text", "v0.3.7")
+
+	fake := newFakeOSV(t)
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	s := New(db, log, config.VulnScanConfig{OSVURL: fake.srv.URL})
+	if _, _, err := s.Sweep(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	sev, id, scanned, err := db.WorstVuln(ctx, "gomod", "proxy.golang.org", "golang.org/x/text", "v0.3.7")
+	if err != nil || sev != "critical" || id != "GO-TEST-TEXT" || !scanned {
+		t.Fatalf("worst vuln: %s %s scanned=%v err=%v", sev, id, scanned, err)
+	}
+	sev, id, scanned, err = db.WorstVuln(ctx, "npm", "registry.npmjs.org", "lodash", "4.17.20")
+	if err != nil || sev != "high" || id != "GHSA-TEST-LODASH" || !scanned {
+		t.Fatalf("worst vuln lodash: %s %s scanned=%v err=%v", sev, id, scanned, err)
+	}
+	// Never-seen version: no findings, not scanned.
+	sev, _, scanned, err = db.WorstVuln(ctx, "npm", "registry.npmjs.org", "lodash", "9.9.9")
+	if err != nil || sev != "" || scanned {
+		t.Fatalf("unseen version: sev=%q scanned=%v err=%v", sev, scanned, err)
+	}
+}
+
+func TestKickTriggersSweep(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	db, err := meta.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	fake := newFakeOSV(t)
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	s := New(db, log, config.VulnScanConfig{OSVURL: fake.srv.URL, Interval: time.Hour})
+	s.kickDelay = 10 * time.Millisecond
+	db.SetVersionHook(s.Kick)
+	go s.Run(ctx) // initial sweep sees an empty inventory
+
+	time.Sleep(50 * time.Millisecond)
+	seedVersion(t, db, "npm", "registry.npmjs.org", "lodash", "4.17.20") // fires the hook
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if out, _ := db.ListVulnFindings(ctx, "", "", "", 10); len(out) == 1 {
+			return // scanned well before the hour interval
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatal("kick did not trigger a sweep within 3s")
+}

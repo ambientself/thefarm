@@ -41,7 +41,11 @@ against the OSV.dev vulnerability database on a cadence and rescanned
 periodically; list_vulnerabilities reports the findings. Versions pulled very
 recently may not be scanned yet, and oci, helm, and generic artifacts are not
 scanned at all (no package-level identity without SBOM extraction), so an
-empty result is not a clean bill of health for those.`
+empty result is not a clean bill of health for those.
+Policy rules can gate on findings (vulns: <min severity> in a match block);
+check_policy consults them, so its answer can change as scans land. Unscanned
+versions pass such rules (fail open), so the first pull of a brand-new
+version may succeed and later pulls be denied.`
 
 // Handler returns the /mcp HTTP handler over the shared services.
 func Handler(s *core.Services) http.Handler {
