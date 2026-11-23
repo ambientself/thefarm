@@ -17,6 +17,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/opencontainers/go-digest"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/ambientself/thefarm/internal/config"
@@ -372,5 +373,75 @@ func TestVulnGate(t *testing.T) {
 	// vulnerable tarball itself is what's blocked.
 	if res, _ := get(t, f.srv.URL+"/npm/fake.npm/left-pad", nil); res.StatusCode != http.StatusOK {
 		t.Fatalf("packument after gate: status %d", res.StatusCode)
+	}
+}
+
+// cancelingStore cancels the request context the moment Put has consumed the
+// stream — the deterministic version of a client (plain curl) closing its
+// connection as the last byte arrives, while the S3 commit is still running.
+type cancelingStore struct {
+	core.Store
+	cancel atomic.Pointer[context.CancelFunc]
+}
+
+func (s *cancelingStore) Put(ctx context.Context, r io.Reader, expected digest.Digest) (digest.Digest, int64, error) {
+	body, err := io.ReadAll(r) // the tee has now written every byte to the client
+	if err != nil {
+		return "", 0, err
+	}
+	if c := s.cancel.Load(); c != nil {
+		(*c)() // the client vanishes here
+	}
+	if err := ctx.Err(); err != nil {
+		return "", 0, err // what the real S3 client returns once canceled
+	}
+	return s.Store.Put(ctx, bytes.NewReader(body), expected)
+}
+
+// TestColdCacheSurvivesClientClose: a client disconnect right after the final
+// body byte must not cancel the cache commit — the pull must still be cached
+// and recorded in the inventory (the vuln scan gate depends on that record).
+func TestColdCacheSurvivesClientClose(t *testing.T) {
+	fake := newFakeNpm(t)
+	dir := t.TempDir()
+	db, err := meta.Open(filepath.Join(dir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	policyPath := filepath.Join(dir, "policy.yaml")
+	os.WriteFile(policyPath, []byte(testPolicy), 0o644)
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	engine, err := policy.New(policyPath, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := fake.srv.Listener.Addr().String()
+	store := &cancelingStore{Store: cas.NewMem()}
+	services := &core.Services{
+		Store: store, Meta: db, Policy: engine, Inventory: syncRecorder{db},
+		Upstreams: upstream.NewResolver(upstream.Overrides(map[string]string{
+			"fake.npm": fake.srv.URL, host: fake.srv.URL,
+		}), log),
+		Flight: &singleflight.Group{}, Log: log, Config: config.Default(),
+	}
+	farmHandler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithCancel(r.Context())
+		store.cancel.Store(&cancel)
+		defer cancel()
+		farmHandler.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	t.Cleanup(srv.Close)
+
+	get(t, srv.URL+"/npm/fake.npm/left-pad", nil)
+	get(t, srv.URL+"/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz", nil)
+
+	ptr, err := db.GetPointer(context.Background(), "npm:fake.npm:tarball:left-pad:left-pad-1.3.0.tgz")
+	if err != nil || ptr == nil {
+		t.Fatalf("tarball not cached after client-close race (ptr=%v err=%v)", ptr, err)
+	}
+	if ptr.VersionID == 0 {
+		t.Fatal("tarball cached without a version")
 	}
 }

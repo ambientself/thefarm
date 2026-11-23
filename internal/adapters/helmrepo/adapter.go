@@ -148,6 +148,9 @@ func (a *Adapter) fetchIndex(ctx context.Context, hostkey, sub, repoPath, key st
 		return indexResult{}, fmt.Errorf("index exceeds %d bytes", maxIndexSize)
 	}
 	dgst := digest.FromBytes(body)
+	// The body is fully fetched; the commit and metadata writes must not die
+	// with the client (see the npm adapter's cold tarball path).
+	ctx = context.WithoutCancel(ctx)
 	if _, _, err := a.s.Store.Put(ctx, bytes.NewReader(body), dgst); err != nil {
 		return indexResult{}, err
 	}
@@ -309,6 +312,9 @@ func (a *Adapter) fetchChart(ctx context.Context, hostkey, sub, chartName, versi
 		return fmt.Errorf("chart exceeds %d bytes", maxChartSize)
 	}
 	dgst := digest.FromBytes(body)
+	// The body is fully fetched; the commit and metadata writes must not die
+	// with the client (see the npm adapter's cold tarball path).
+	ctx = context.WithoutCancel(ctx)
 	if _, _, err := a.s.Store.Put(ctx, bytes.NewReader(body), dgst); err != nil {
 		return err
 	}

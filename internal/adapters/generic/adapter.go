@@ -12,6 +12,7 @@
 package generic
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -178,6 +179,9 @@ func (a *Adapter) streamCold(w http.ResponseWriter, r *http.Request, hostkey, fp
 	if r.Method == http.MethodHead {
 		return nil
 	}
+	// Commit and inventory writes must not die with the client (see the npm
+	// adapter's cold tarball path for the full story).
+	ctx = context.WithoutCancel(ctx)
 	dgst, size, err := a.s.Store.Put(ctx, io.TeeReader(res.Body, w), "")
 	if err != nil {
 		return fmt.Errorf("cache %s/%s: %w", hostkey, fpath, err)

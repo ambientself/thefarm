@@ -219,6 +219,9 @@ func (a *Adapter) fetchManifestByTag(ctx context.Context, hostkey, name, tag, ac
 	}
 	mediaType := res.Header.Get("Content-Type")
 
+	// The body is fully fetched; the commit and metadata writes must not die
+	// with the client (see the npm adapter's cold tarball path).
+	ctx = context.WithoutCancel(ctx)
 	if _, _, err := a.s.Store.Put(ctx, bytes.NewReader(body), dgst); err != nil {
 		return manifestResult{}, err
 	}
@@ -292,6 +295,9 @@ func (a *Adapter) fetchManifestByDigest(ctx context.Context, hostkey, name strin
 		return manifestResult{}, fmt.Errorf("manifest body digest %s does not match requested %s", got, d)
 	}
 	mediaType := res.Header.Get("Content-Type")
+	// The body is fully fetched; the commit and metadata writes must not die
+	// with the client (see the npm adapter's cold tarball path).
+	ctx = context.WithoutCancel(ctx)
 	if _, _, err := a.s.Store.Put(ctx, bytes.NewReader(body), d); err != nil {
 		return manifestResult{}, err
 	}
@@ -498,6 +504,9 @@ func (a *Adapter) streamBlobCold(w http.ResponseWriter, r *http.Request, hostkey
 	// Tee: the client receives bytes as the CAS upload consumes them. On
 	// digest mismatch the upload aborts uncommitted; the client's own digest
 	// verification fails its pull. Nothing bad is cached.
+	// Commit and inventory writes must not die with the client (see the npm
+	// adapter's cold tarball path for the full story).
+	ctx = context.WithoutCancel(ctx)
 	_, size, err := a.s.Store.Put(ctx, io.TeeReader(res.Body, w), d)
 	if err != nil {
 		return fmt.Errorf("cache blob %s: %w", d, err)

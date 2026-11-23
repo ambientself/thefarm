@@ -320,6 +320,9 @@ func (a *Adapter) streamCrateCold(w http.ResponseWriter, r *http.Request, hostke
 	if r.Method == http.MethodHead {
 		return nil
 	}
+	// Commit and inventory writes must not die with the client (see the npm
+	// adapter's cold tarball path for the full story).
+	ctx = context.WithoutCancel(ctx)
 	dgst, size, err := a.s.Store.Put(ctx, io.TeeReader(res.Body, w), expected)
 	if err != nil {
 		return fmt.Errorf("cache crate %s-%s: %w", crate, version, err)
@@ -469,6 +472,9 @@ func (a *Adapter) fetchSmall(ctx context.Context, hostkey, path, key string, ttl
 		return fmt.Errorf("%s exceeds %d bytes", path, maxIndexFileSize)
 	}
 	dgst := digest.FromBytes(body)
+	// The body is fully fetched; the commit and metadata writes must not die
+	// with the client (see the npm adapter's cold tarball path).
+	ctx = context.WithoutCancel(ctx)
 	if _, _, err := a.s.Store.Put(ctx, bytes.NewReader(body), dgst); err != nil {
 		return err
 	}

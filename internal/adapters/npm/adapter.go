@@ -201,6 +201,9 @@ func (a *Adapter) fetchPackument(ctx context.Context, hostkey, name, accept, key
 		return packumentResult{}, fmt.Errorf("packument exceeds %d bytes", maxPackumentSize)
 	}
 	dgst := digest.FromBytes(body)
+	// The body is fully fetched; the commit and metadata writes must not die
+	// with the client (see the npm adapter's cold tarball path).
+	ctx = context.WithoutCancel(ctx)
 	if _, _, err := a.s.Store.Put(ctx, bytes.NewReader(body), dgst); err != nil {
 		return packumentResult{}, err
 	}
@@ -394,6 +397,12 @@ func (a *Adapter) streamTarballCold(w http.ResponseWriter, r *http.Request, host
 		_, err := io.Copy(w, res.Body)
 		return err
 	}
+	// The cache commit and inventory writes must not die with the client: one
+	// that closes its connection as the last byte arrives (curl does) would
+	// cancel the S3 completion — artifact served but nothing cached or
+	// recorded. Mid-stream disconnects still abort via the response writer
+	// and the upstream body, which keep the request context.
+	ctx = context.WithoutCancel(ctx)
 	dgst, size, err := a.s.Store.Put(ctx, io.TeeReader(res.Body, w), expected)
 	if err != nil {
 		return fmt.Errorf("cache tarball %s: %w", file, err)

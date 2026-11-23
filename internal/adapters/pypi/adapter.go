@@ -175,6 +175,9 @@ func (a *Adapter) fetchIndex(ctx context.Context, hostkey, project, accept, key 
 		return indexResult{}, fmt.Errorf("index exceeds %d bytes", maxIndexSize)
 	}
 	dgst := digest.FromBytes(body)
+	// The body is fully fetched; the commit and metadata writes must not die
+	// with the client (see the npm adapter's cold tarball path).
+	ctx = context.WithoutCancel(ctx)
 	if _, _, err := a.s.Store.Put(ctx, bytes.NewReader(body), dgst); err != nil {
 		return indexResult{}, err
 	}
@@ -397,6 +400,9 @@ func (a *Adapter) streamFileCold(w http.ResponseWriter, r *http.Request, shaHex,
 	if r.Method == http.MethodHead {
 		return nil
 	}
+	// Commit and inventory writes must not die with the client (see the npm
+	// adapter's cold tarball path for the full story).
+	ctx = context.WithoutCancel(ctx)
 	dgst, size, err := a.s.Store.Put(ctx, io.TeeReader(res.Body, w), expected)
 	if err != nil {
 		return fmt.Errorf("cache pypi file %s: %w", fpath, err)

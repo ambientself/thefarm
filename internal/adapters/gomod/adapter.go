@@ -245,6 +245,9 @@ func (a *Adapter) streamZipCold(w http.ResponseWriter, r *http.Request, hostkey,
 	if r.Method == http.MethodHead {
 		return nil
 	}
+	// Commit and inventory writes must not die with the client (see the npm
+	// adapter's cold tarball path for the full story).
+	ctx = context.WithoutCancel(ctx)
 	dgst, size, err := a.s.Store.Put(ctx, io.TeeReader(res.Body, w), "")
 	if err != nil {
 		return fmt.Errorf("cache module zip %s: %w", upPath, err)
@@ -344,6 +347,9 @@ func (a *Adapter) fetchSmallFrom(ctx context.Context, kind, hostkey, path, key s
 		return fmt.Errorf("%s exceeds %d bytes", path, maxMetaSize)
 	}
 	dgst := digest.FromBytes(body)
+	// The body is fully fetched; the commit and metadata writes must not die
+	// with the client (see the npm adapter's cold tarball path).
+	ctx = context.WithoutCancel(ctx)
 	if _, _, err := a.s.Store.Put(ctx, bytes.NewReader(body), dgst); err != nil {
 		return err
 	}
