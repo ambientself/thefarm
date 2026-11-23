@@ -44,11 +44,15 @@ s3:
 #   min_age: 5m     # never evict blobs accessed this recently
 
 # Vulnerability scanning: package versions in the inventory (npm, pypi, gomod,
-# crates) are checked against OSV.dev and rescanned on a cadence. Report-only —
-# findings surface in /api/v1/vulns, the UI, and the MCP server, and never
-# block a pull. On by default; this is the farm's only outbound traffic that
-# no client asked for, so it can be disabled entirely.
+# crates) are checked against OSV.dev and rescanned on a cadence, and container
+# images are scanned by reading the package databases inside their cached
+# layers (apk/dpkg, Python dist-info, node_modules). Report-only unless a
+# vulns: policy rule gates on the findings. On by default; OSV queries are the
+# farm's only outbound traffic that no client asked for, so it can be disabled
+# entirely.
 # vulnscan:
 #   enabled: true
 #   interval: 1h    # sweep cadence (new versions picked up within this)
 #   rescan: 24h     # re-check known versions this often (new advisories)
+#   images: true    # extract and scan SBOMs from cached OCI layers
+#   max_layer_bytes: 2GiB  # per-layer decompressed cap during extraction

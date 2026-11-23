@@ -79,9 +79,20 @@ Working end to end today:
   periodically — the inventory *is* the SBOM, so there are no agents or
   lockfile scans. Findings (severity, CVSS, CVE aliases, the fixed version)
   surface in `/api/v1/vulns`, the UI, the `list_vulnerabilities` MCP tool,
-  and `/metrics`. Container images/Helm charts/generic artifacts are not
-  scanned (no package-level identity without SBOM extraction — a later
-  milestone).
+  and `/metrics`. Helm charts and generic artifacts are not scanned (no
+  package-level identity).
+- **Image-content scanning**: container images are scanned too, from bytes
+  the farm already holds — the layers clients pulled are unpacked in memory
+  (never written to disk) and the package inventories inside are read: OS
+  packages from apk and dpkg databases (Alpine, Debian, Ubuntu, Wolfi,
+  Chainguard, distroless `status.d`) and language packages from Python
+  dist-info and `node_modules` metadata. Those feed the same OSV scan, with
+  findings attributed to the package inside the image. The extracted SBOM is
+  queryable (`/api/v1/image-packages`, the `list_image_packages` MCP tool).
+  Only layers that were actually pulled through the farm can be read, so a
+  partially pulled image scans partially (and completes as layers arrive —
+  each cold layer re-arms the scan). RPM databases and Go binary build info
+  are not read yet.
 - **Policy over findings**: a rule can gate pulls on the scan results —
   `match: { vulns: high }` denies any version with a known finding at or
   above that severity, and the client's error names the advisory
@@ -163,13 +174,15 @@ rules:
   - id: block-vulnerable
     action: deny
     reason: "Known vulnerability"
-    match: { type: [npm, pypi, gomod, crates], vulns: high }
+    match: { type: [oci, npm, pypi, gomod, crates], vulns: high }
 ```
 
 Values are exact strings, `**` globs, lists (OR), `{not: ...}`, or
 `semver:<constraint>` for versions. `vulns: <critical|high|medium|low|any>`
 matches versions with a known OSV finding at or above that severity
 (unscanned versions never match — see the vulnerability scanning bullet).
+For images it gates tag and by-digest manifest pulls alike, on the findings
+extracted from the image's layers.
 
 ## API
 
@@ -201,4 +214,6 @@ serve path.
 - ~~MCP server over the API~~ ✓
 - ~~Vulnerability scanning over the inventory (OSV.dev)~~ ✓
 - ~~Policy rules over vuln findings (`vulns: high`)~~ ✓
-- Later: image-content scanning (SBOM extraction), air-gap export/import
+- ~~Image-content scanning (SBOM extraction from cached layers)~~ ✓
+- Later: rpm package databases and Go binary build info in image scans,
+  air-gap export/import

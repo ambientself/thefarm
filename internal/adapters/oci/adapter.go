@@ -321,6 +321,13 @@ func (a *Adapter) fetchManifestByDigest(ctx context.Context, hostkey, name strin
 		}
 	}
 	a.linkChildren(ctx, verID, body)
+	if ok {
+		// New platform-manifest content attached to an existing version:
+		// what the image contains may differ from what was scanned.
+		if err := a.s.Meta.InvalidateScan(ctx, verID); err != nil {
+			a.s.Log.Warn("invalidate scan failed", "version_id", verID, "err", err)
+		}
+	}
 	return manifestResult{dgst: d, mediaType: mediaType, versionID: verID}, nil
 }
 
@@ -513,6 +520,11 @@ func (a *Adapter) streamBlobCold(w http.ResponseWriter, r *http.Request, hostkey
 	}
 	if err := a.s.Meta.RecordBlob(ctx, d.String(), size, mt); err != nil {
 		a.s.Log.Warn("record blob failed", "digest", d, "err", err)
+	}
+	// A layer just landed: images scanned while it was missing can now be
+	// extracted fully, so their scans are re-armed (and the scanner kicked).
+	if err := a.s.Meta.InvalidateScansForBlob(ctx, d.String()); err != nil {
+		a.s.Log.Warn("invalidate scans failed", "digest", d, "err", err)
 	}
 	a.s.Inventory.RecordPull(core.PullEvent{
 		BlobDigest: d.String(), CacheHit: false,

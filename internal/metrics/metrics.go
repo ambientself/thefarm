@@ -77,6 +77,12 @@ var (
 		Help: "Current vulnerability findings over the inventory, by severity.",
 	}, []string{"severity"})
 
+	// ImageExtracts counts image SBOM extractions by outcome status.
+	ImageExtracts = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "thefarm_image_extracts_total",
+		Help: "Image SBOM extractions from cached OCI layers, by status.",
+	}, []string{"status"})
+
 	// GCEvictedBlobs / GCEvictedBytes count cache eviction work.
 	GCEvictedBlobs = promauto.NewCounter(prometheus.CounterOpts{
 		Name: "thefarm_gc_evicted_blobs_total",

@@ -98,6 +98,14 @@ type VulnScanConfig struct {
 	Interval time.Duration `yaml:"interval"` // sweep cadence (default 1h)
 	Rescan   time.Duration `yaml:"rescan"`   // re-check versions this often (default 24h)
 	OSVURL   string        `yaml:"osv_url"`  // default https://api.osv.dev (test override)
+
+	// Images controls SBOM extraction from cached OCI layers (default true):
+	// the packages inside an image are inventoried and scanned like any
+	// other, and vulns: policy rules then gate image pulls too.
+	Images *bool `yaml:"images"`
+	// MaxLayerBytes caps the decompressed bytes read per layer during
+	// extraction (default 2GiB); larger layers skip their platform.
+	MaxLayerBytes ByteSize `yaml:"max_layer_bytes"`
 }
 
 // On reports whether scanning is enabled.

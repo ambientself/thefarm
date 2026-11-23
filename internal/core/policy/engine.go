@@ -53,7 +53,13 @@ func (ec *evalCtx) worstVuln() (severity, vulnID string) {
 	if !ec.looked {
 		ec.looked = true
 		if ec.lookup != nil {
-			sev, id, _, err := ec.lookup.WorstVuln(ec.ctx, ec.req.ArtifactType, ec.req.Upstream, ec.req.Name, ec.req.Version)
+			// By-digest OCI requests carry no version; the lookup matches
+			// the digest against version rows and their linked blobs.
+			ver := ec.req.Version
+			if ver == "" {
+				ver = ec.req.Digest
+			}
+			sev, id, _, err := ec.lookup.WorstVuln(ec.ctx, ec.req.ArtifactType, ec.req.Upstream, ec.req.Name, ver)
 			if err != nil {
 				ec.log.Warn("vuln lookup failed; vuln rules fail open", "name", ec.req.Name, "err", err)
 			} else {

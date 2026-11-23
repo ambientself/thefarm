@@ -1,0 +1,251 @@
+package image
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"fmt"
+	"io"
+	"path"
+	"sort"
+	"strings"
+
+	"github.com/klauspost/compress/zstd"
+
+	"github.com/ambientself/thefarm/internal/core"
+)
+
+// Package is one installed package found inside an image.
+type Package struct {
+	Ecosystem string `json:"ecosystem"`
+	Name      string `json:"name"`
+	Version   string `json:"version"`
+}
+
+// Limits bounds what Extract is willing to read. Zero values take defaults.
+type Limits struct {
+	MaxFileBytes  int64 // per tracked file (default 16 MiB)
+	MaxLayerBytes int64 // decompressed bytes per layer (default 2 GiB)
+}
+
+func (l Limits) fileCap() int64 {
+	if l.MaxFileBytes > 0 {
+		return l.MaxFileBytes
+	}
+	return 16 << 20
+}
+
+func (l Limits) layerCap() int64 {
+	if l.MaxLayerBytes > 0 {
+		return l.MaxLayerBytes
+	}
+	return 2 << 30
+}
+
+// Result is what Extract found across every platform it could fully read.
+type Result struct {
+	Packages  []Package
+	Extracted int      // platforms fully extracted
+	Skipped   int      // platforms skipped (missing layers, over limits, bad layers)
+	Notes     []string // human-readable reasons for skips and oddities
+}
+
+// Extract walks the given platforms' layers in order, applying overlay
+// semantics (later layers override, whiteouts delete) to a small set of
+// tracked files, and parses the package inventories out of them. A platform
+// is skipped whole when any of its layers is absent from the CAS or breaks a
+// limit; packages are the deduplicated union across extracted platforms.
+func Extract(ctx context.Context, store core.Store, platforms []Platform, lim Limits) Result {
+	var res Result
+	seen := map[Package]bool{}
+	for _, p := range platforms {
+		pkgs, err := extractPlatform(ctx, store, p, lim)
+		if err != nil {
+			res.Skipped++
+			res.Notes = append(res.Notes, fmt.Sprintf("%s: %v", shortDigest(p.ManifestDigest.String()), err))
+			continue
+		}
+		res.Extracted++
+		for _, pkg := range pkgs {
+			if !seen[pkg] {
+				seen[pkg] = true
+				res.Packages = append(res.Packages, pkg)
+			}
+		}
+	}
+	sort.Slice(res.Packages, func(i, j int) bool {
+		a, b := res.Packages[i], res.Packages[j]
+		if a.Ecosystem != b.Ecosystem {
+			return a.Ecosystem < b.Ecosystem
+		}
+		if a.Name != b.Name {
+			return a.Name < b.Name
+		}
+		return a.Version < b.Version
+	})
+	return res
+}
+
+func extractPlatform(ctx context.Context, store core.Store, p Platform, lim Limits) ([]Package, error) {
+	// Every layer must be cached: a partial overlay would misreport what is
+	// installed (e.g. miss the upgrade that fixed a package).
+	for _, l := range p.Layers {
+		ok, err := store.Has(ctx, l.Digest)
+		if err != nil {
+			return nil, err
+		}
+		if !ok {
+			return nil, fmt.Errorf("layer %s not cached", shortDigest(l.Digest.String()))
+		}
+	}
+	files := map[string][]byte{}
+	for _, l := range p.Layers {
+		if err := walkLayer(ctx, store, l, lim, files); err != nil {
+			return nil, fmt.Errorf("layer %s: %w", shortDigest(l.Digest.String()), err)
+		}
+	}
+	return parseFiles(files), nil
+}
+
+// walkLayer streams one layer tar, updating files with overlay semantics.
+func walkLayer(ctx context.Context, store core.Store, l Layer, lim Limits, files map[string][]byte) error {
+	rc, _, err := store.Get(ctx, l.Digest)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	dec, err := decompress(rc)
+	if err != nil {
+		return err
+	}
+	defer dec.Close()
+	cr := &cappedReader{r: dec, left: lim.layerCap()}
+	tr := tar.NewReader(cr)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			if cr.left <= 0 {
+				return fmt.Errorf("exceeds %d decompressed bytes", lim.layerCap())
+			}
+			return err
+		}
+		name := path.Clean(strings.TrimPrefix(hdr.Name, "/"))
+		if name == "." || name == ".." || strings.HasPrefix(name, "../") {
+			continue
+		}
+		dir, base := path.Split(name)
+		switch {
+		case base == ".wh..wh..opq":
+			// Opaque dir: everything under dir from lower layers is hidden.
+			for k := range files {
+				if strings.HasPrefix(k, dir) {
+					delete(files, k)
+				}
+			}
+		case strings.HasPrefix(base, ".wh."):
+			target := dir + strings.TrimPrefix(base, ".wh.")
+			delete(files, target)
+			for k := range files {
+				if strings.HasPrefix(k, target+"/") {
+					delete(files, k)
+				}
+			}
+		case hdr.Typeflag == tar.TypeReg && tracked(name):
+			if hdr.Size > lim.fileCap() {
+				continue // a tracked file this large is not a package DB
+			}
+			b, err := io.ReadAll(io.LimitReader(tr, lim.fileCap()))
+			if err != nil {
+				return err
+			}
+			files[name] = b
+		}
+	}
+}
+
+// tracked reports whether a tar entry path is one the parsers care about.
+func tracked(name string) bool {
+	switch name {
+	case "etc/os-release", "usr/lib/os-release",
+		"lib/apk/db/installed", "usr/lib/apk/db/installed",
+		"var/lib/dpkg/status":
+		return true
+	}
+	if strings.HasPrefix(name, "var/lib/dpkg/status.d/") &&
+		!strings.Contains(strings.TrimPrefix(name, "var/lib/dpkg/status.d/"), "/") {
+		// Direct children only; skip dpkg's .md5sums companions.
+		return !strings.HasSuffix(name, ".md5sums")
+	}
+	if strings.HasSuffix(name, ".dist-info/METADATA") || strings.HasSuffix(name, ".egg-info/PKG-INFO") {
+		return strings.Contains(name, "site-packages/") || strings.Contains(name, "dist-packages/")
+	}
+	if strings.HasSuffix(name, "/package.json") {
+		if i := strings.LastIndex(name, "node_modules/"); i >= 0 {
+			rel := name[i+len("node_modules/") : len(name)-len("/package.json")]
+			// Direct child of node_modules: "lodash" or "@scope/pkg".
+			segs := strings.Count(rel, "/")
+			return segs == 0 || (segs == 1 && strings.HasPrefix(rel, "@"))
+		}
+	}
+	return false
+}
+
+// decompress sniffs the layer's compression from its magic bytes; the media
+// type is advisory at best in the wild.
+func decompress(r io.Reader) (io.ReadCloser, error) {
+	br := bufio.NewReaderSize(r, 32<<10)
+	magic, err := br.Peek(4)
+	if err != nil && err != io.EOF {
+		return nil, err
+	}
+	switch {
+	case len(magic) >= 2 && magic[0] == 0x1f && magic[1] == 0x8b:
+		zr, err := gzip.NewReader(br)
+		if err != nil {
+			return nil, err
+		}
+		return zr, nil
+	case len(magic) >= 4 && bytes.Equal(magic, []byte{0x28, 0xb5, 0x2f, 0xfd}):
+		zr, err := zstd.NewReader(br)
+		if err != nil {
+			return nil, err
+		}
+		return zr.IOReadCloser(), nil
+	default:
+		// Assume an uncompressed tar; a non-tar layer (wasm, helm chart
+		// config, ...) fails at the first tar header and skips the platform.
+		return io.NopCloser(br), nil
+	}
+}
+
+type cappedReader struct {
+	r    io.Reader
+	left int64
+}
+
+func (c *cappedReader) Read(p []byte) (int, error) {
+	if c.left <= 0 {
+		return 0, fmt.Errorf("decompressed size limit exceeded")
+	}
+	if int64(len(p)) > c.left {
+		p = p[:c.left]
+	}
+	n, err := c.r.Read(p)
+	c.left -= int64(n)
+	return n, err
+}
+
+func shortDigest(d string) string {
+	if i := strings.Index(d, ":"); i >= 0 && len(d) > i+13 {
+		return d[:i+13]
+	}
+	return d
+}

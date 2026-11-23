@@ -112,7 +112,7 @@ func run(log *slog.Logger, configPath, listenOverride, policyOverride string) er
 		go gc.New(store, db, log, int64(cfg.GC.MaxBytes), cfg.GC.Interval, cfg.GC.MinAge).Run(ctx)
 	}
 	if cfg.VulnScan.On() {
-		scanner := vuln.New(db, log, cfg.VulnScan)
+		scanner := vuln.New(db, store, log, cfg.VulnScan)
 		db.SetVersionHook(scanner.Kick) // new versions get scanned within seconds
 		go scanner.Run(ctx)
 	}

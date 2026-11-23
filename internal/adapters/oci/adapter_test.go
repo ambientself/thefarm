@@ -299,6 +299,38 @@ func TestPullThrough(t *testing.T) {
 	}
 }
 
+func TestColdBlobReArmsScan(t *testing.T) {
+	f := newFarm(t)
+	ctx := context.Background()
+	base := f.srv.URL + "/v2/fake.test/library/thing"
+
+	// Manifest pull creates the version and links its children.
+	if res, body := get(t, base+"/manifests/1.0",
+		map[string]string{"Accept": "application/vnd.oci.image.manifest.v1+json"}); res.StatusCode != http.StatusOK {
+		t.Fatalf("manifest status %d: %s", res.StatusCode, body)
+	}
+	verID, ok, err := f.db.VersionForBlob(ctx, f.fake.layerDgst.String())
+	if err != nil || !ok {
+		t.Fatalf("no version linked to the layer: ok=%v err=%v", ok, err)
+	}
+	// The scanner marks it scanned (no layers were cached yet).
+	if err := f.db.SetVersionVulns(ctx, verID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := f.db.ImageVersionsToScan(ctx, 0, 10); err != nil || len(due) != 0 {
+		t.Fatalf("version still due after scan: %v (%v)", due, err)
+	}
+
+	// A client pulls the layer: the cold blob landing re-arms the scan.
+	if res, _ := get(t, base+"/blobs/"+f.fake.layerDgst.String(), nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("blob status %d", res.StatusCode)
+	}
+	due, err := f.db.ImageVersionsToScan(ctx, 0, 10)
+	if err != nil || len(due) != 1 || due[0].VersionID != verID {
+		t.Fatalf("blob arrival did not re-arm the scan: %v (%v)", due, err)
+	}
+}
+
 func TestPolicyDeny(t *testing.T) {
 	f := newFarm(t)
 	res, body := get(t, f.srv.URL+"/v2/fake.test/library/thing/manifests/latest", nil)

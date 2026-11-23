@@ -219,6 +219,32 @@ func TestVulnRules(t *testing.T) {
 	}
 }
 
+func TestVulnRuleByDigest(t *testing.T) {
+	// A by-digest OCI request carries no version; the digest stands in for it
+	// in the lookup, so image findings gate digest pulls too.
+	const policy = `
+version: 1
+default: allow
+rules:
+  - id: block-vulnerable
+    action: deny
+    reason: "Known vulnerability"
+    match: { type: oci, vulns: high }
+`
+	e := newTestEngine(t, policy)
+	e.SetVulnLookup(&fakeVulns{findings: map[string][2]string{
+		"library/alpine@sha256:feedfeed": {"critical", "CVE-TEST"},
+	}})
+	dec := e.Evaluate(context.Background(), core.PolicyRequest{
+		ArtifactType: "oci", Upstream: "docker.io", Name: "library/alpine", Digest: "sha256:feedfeed"})
+	if dec.Allow || dec.RuleID != "block-vulnerable" {
+		t.Fatalf("by-digest pull not denied: %+v", dec)
+	}
+	if want := "Known vulnerability (CVE-TEST, critical)"; dec.Reason != want {
+		t.Fatalf("reason %q, want %q", dec.Reason, want)
+	}
+}
+
 func TestVulnRuleWithoutLookup(t *testing.T) {
 	e := newTestEngine(t, vulnPolicy) // no SetVulnLookup
 	dec := e.Evaluate(context.Background(), core.PolicyRequest{

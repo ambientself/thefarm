@@ -1,6 +1,9 @@
 package vuln
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -14,7 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/opencontainers/go-digest"
+
 	"github.com/ambientself/thefarm/internal/config"
+	"github.com/ambientself/thefarm/internal/core"
+	"github.com/ambientself/thefarm/internal/core/cas"
 	"github.com/ambientself/thefarm/internal/core/meta"
 )
 
@@ -65,6 +72,8 @@ func newFakeOSV(t *testing.T) *fakeOSV {
 				}})
 			case q.Package.Ecosystem == "Go" && q.Package.Name == "golang.org/x/text" && q.Version == "0.3.7":
 				results = append(results, map[string][]hit{"vulns": {{ID: "GO-TEST-TEXT", Modified: "2024-02-02T00:00:00Z"}}})
+			case q.Package.Ecosystem == "Alpine:v3.20" && q.Package.Name == "busybox" && q.Version == "1.36.1-r29":
+				results = append(results, map[string][]hit{"vulns": {{ID: "CVE-TEST-BUSYBOX", Modified: "2024-03-03T00:00:00Z"}}})
 			default:
 				results = append(results, map[string][]hit{})
 			}
@@ -107,6 +116,17 @@ func newFakeOSV(t *testing.T) *fakeOSV {
 					"ranges": [{"type": "SEMVER", "events": [{"introduced": "0"}, {"fixed": "0.3.8"}]}]
 				}]
 			}`)
+		case "CVE-TEST-BUSYBOX":
+			fmt.Fprint(w, `{
+				"id": "CVE-TEST-BUSYBOX",
+				"summary": "Heap overflow in busybox awk",
+				"modified": "2024-03-03T00:00:00Z",
+				"severity": [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H"}],
+				"affected": [{
+					"package": {"ecosystem": "Alpine:v3.20", "name": "busybox"},
+					"ranges": [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"fixed": "1.36.1-r30"}]}]
+				}]
+			}`)
 		default:
 			http.NotFound(w, r)
 		}
@@ -144,7 +164,7 @@ func TestSweep(t *testing.T) {
 
 	fake := newFakeOSV(t)
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
-	s := New(db, log, config.VulnScanConfig{OSVURL: fake.srv.URL, Rescan: time.Second})
+	s := New(db, nil, log, config.VulnScanConfig{OSVURL: fake.srv.URL, Rescan: time.Second})
 
 	scanned, found, err := s.Sweep(ctx)
 	if err != nil {
@@ -230,7 +250,7 @@ func TestSweepOSVDown(t *testing.T) {
 	}))
 	defer srv.Close()
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
-	s := New(db, log, config.VulnScanConfig{OSVURL: srv.URL})
+	s := New(db, nil, log, config.VulnScanConfig{OSVURL: srv.URL})
 	if _, _, err := s.Sweep(ctx); err == nil {
 		t.Fatal("sweep should surface OSV failure")
 	}
@@ -253,7 +273,7 @@ func TestWorstVuln(t *testing.T) {
 
 	fake := newFakeOSV(t)
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
-	s := New(db, log, config.VulnScanConfig{OSVURL: fake.srv.URL})
+	s := New(db, nil, log, config.VulnScanConfig{OSVURL: fake.srv.URL})
 	if _, _, err := s.Sweep(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -273,6 +293,182 @@ func TestWorstVuln(t *testing.T) {
 	}
 }
 
+// imageFixture caches a one-layer alpine-style image in a memstore and seeds
+// its inventory row, returning (layer digest, manifest digest, version id).
+func imageFixture(t *testing.T, db *meta.DB, store core.Store, tag string, withLayer bool) (digest.Digest, digest.Digest, int64) {
+	t.Helper()
+	ctx := context.Background()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for _, e := range [][2]string{
+		{"etc/os-release", "ID=alpine\nVERSION_ID=3.20.3\n"},
+		{"lib/apk/db/installed", "P:busybox\nV:1.36.1-r29\n\nP:zlib\nV:1.3.1-r1\n"},
+		{"usr/lib/python3.12/site-packages/requests-2.31.0.dist-info/METADATA", "Name: requests\nVersion: 2.31.0\n"},
+	} {
+		if err := tw.WriteHeader(&tar.Header{Name: e[0], Mode: 0o644, Size: int64(len(e[1])), Typeflag: tar.TypeReg}); err != nil {
+			t.Fatal(err)
+		}
+		tw.Write([]byte(e[1]))
+	}
+	tw.Close()
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	zw.Write(buf.Bytes())
+	zw.Close()
+	layerDigest := digest.FromBytes(gz.Bytes())
+	if withLayer {
+		if _, _, err := store.Put(ctx, bytes.NewReader(gz.Bytes()), ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	manifest := fmt.Sprintf(`{"schemaVersion":2,"layers":[{"mediaType":"application/vnd.oci.image.layer.v1.tar+gzip","digest":%q,"size":%d}]}`,
+		layerDigest, gz.Len())
+	manifestDigest, _, err := store.Put(ctx, strings.NewReader(manifest), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	artID, err := db.UpsertArtifact(ctx, "oci", "docker.io", "library/alpine")
+	if err != nil {
+		t.Fatal(err)
+	}
+	verID, err := db.UpsertVersion(ctx, artID, tag, manifestDigest.String(), int64(len(manifest)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// What the adapter's linkChildren records for the manifest's children.
+	if err := db.LinkVersionBlob(ctx, verID, layerDigest.String()); err != nil {
+		t.Fatal(err)
+	}
+	return layerDigest, manifestDigest, verID
+}
+
+func TestSweepImages(t *testing.T) {
+	ctx := context.Background()
+	db, err := meta.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := cas.NewMem()
+	_, manifestDigest, verID := imageFixture(t, db, store, "3.20", true)
+
+	fake := newFakeOSV(t)
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	s := New(db, store, log, config.VulnScanConfig{OSVURL: fake.srv.URL})
+
+	scanned, found, err := s.Sweep(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if scanned != 1 || found != 1 {
+		t.Fatalf("sweep: scanned=%d found=%d", scanned, found)
+	}
+	// The SBOM landed: OS packages under the distro ecosystem plus the
+	// Python package, each queried against OSV.
+	pkgs, err := db.ImagePackages(ctx, verID)
+	if err != nil || len(pkgs) != 3 {
+		t.Fatalf("image packages: %+v (%v)", pkgs, err)
+	}
+	joined := strings.Join(fake.versions, " ")
+	for _, want := range []string{"Alpine:v3.20/busybox@1.36.1-r29", "Alpine:v3.20/zlib@1.3.1-r1", "PyPI/requests@2.31.0"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("OSV did not see %s: %v", want, fake.versions)
+		}
+	}
+	ext, ok, err := db.ImageExtractState(ctx, verID)
+	if err != nil || !ok || ext.Status != "complete" || ext.PackageCount != 3 {
+		t.Fatalf("extract state: %+v ok=%v err=%v", ext, ok, err)
+	}
+	// The finding is attributed to the package inside the image.
+	findings, err := db.ListVulnFindings(ctx, "oci", "", "", 10)
+	if err != nil || len(findings) != 1 {
+		t.Fatalf("findings: %+v (%v)", findings, err)
+	}
+	f := findings[0]
+	if f.VulnID != "CVE-TEST-BUSYBOX" || f.Package != "busybox" || f.Severity != "critical" ||
+		f.FixedVersion != "1.36.1-r30" || f.Name != "library/alpine" {
+		t.Fatalf("finding: %+v", f)
+	}
+
+	// Policy lookups hit the same findings by tag and by digest.
+	if sev, id, scanned, err := db.WorstVuln(ctx, "oci", "docker.io", "library/alpine", "3.20"); err != nil ||
+		sev != "critical" || id != "CVE-TEST-BUSYBOX" || !scanned {
+		t.Fatalf("worst by tag: %s %s scanned=%v err=%v", sev, id, scanned, err)
+	}
+	if sev, _, scanned, err := db.WorstVuln(ctx, "oci", "docker.io", "library/alpine", manifestDigest.String()); err != nil ||
+		sev != "critical" || !scanned {
+		t.Fatalf("worst by digest: %s scanned=%v err=%v", sev, scanned, err)
+	}
+
+	// Unchanged image: nothing due, no further OSV traffic.
+	batches := fake.batches.Load()
+	if scanned, _, err := s.Sweep(ctx); err != nil || scanned != 0 {
+		t.Fatalf("resweep: scanned=%d err=%v", scanned, err)
+	}
+	if fake.batches.Load() != batches {
+		t.Fatal("resweep queried OSV for an unchanged image")
+	}
+}
+
+func TestSweepImageMissingLayer(t *testing.T) {
+	ctx := context.Background()
+	db, err := meta.Open(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	store := cas.NewMem()
+	layerDigest, _, verID := imageFixture(t, db, store, "3.20", false) // layer NOT cached
+
+	fake := newFakeOSV(t)
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	s := New(db, store, log, config.VulnScanConfig{OSVURL: fake.srv.URL})
+
+	// The image is marked scanned (fail-open) with the gap recorded.
+	if scanned, found, err := s.Sweep(ctx); err != nil || scanned != 1 || found != 0 {
+		t.Fatalf("sweep: scanned=%d found=%d err=%v", scanned, found, err)
+	}
+	ext, ok, err := db.ImageExtractState(ctx, verID)
+	if err != nil || !ok || ext.Status != "missing-layers" {
+		t.Fatalf("extract state: %+v ok=%v err=%v", ext, ok, err)
+	}
+	if pkgs, _ := db.ImagePackages(ctx, verID); len(pkgs) != 0 {
+		t.Fatalf("packages from an unextractable image: %+v", pkgs)
+	}
+
+	// The layer arrives (a client pulled it): the blob hook re-arms the scan
+	// and the next sweep extracts fully.
+	var gz bytes.Buffer // rebuild the same layer bytes
+	func() {
+		var buf bytes.Buffer
+		tw := tar.NewWriter(&buf)
+		for _, e := range [][2]string{
+			{"etc/os-release", "ID=alpine\nVERSION_ID=3.20.3\n"},
+			{"lib/apk/db/installed", "P:busybox\nV:1.36.1-r29\n\nP:zlib\nV:1.3.1-r1\n"},
+			{"usr/lib/python3.12/site-packages/requests-2.31.0.dist-info/METADATA", "Name: requests\nVersion: 2.31.0\n"},
+		} {
+			tw.WriteHeader(&tar.Header{Name: e[0], Mode: 0o644, Size: int64(len(e[1])), Typeflag: tar.TypeReg})
+			tw.Write([]byte(e[1]))
+		}
+		tw.Close()
+		zw := gzip.NewWriter(&gz)
+		zw.Write(buf.Bytes())
+		zw.Close()
+	}()
+	if _, _, err := store.Put(ctx, bytes.NewReader(gz.Bytes()), layerDigest); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.InvalidateScansForBlob(ctx, layerDigest.String()); err != nil {
+		t.Fatal(err)
+	}
+	if scanned, found, err := s.Sweep(ctx); err != nil || scanned != 1 || found != 1 {
+		t.Fatalf("resweep after layer arrival: scanned=%d found=%d err=%v", scanned, found, err)
+	}
+	if ext, _, _ := db.ImageExtractState(ctx, verID); ext.Status != "complete" || ext.PackageCount != 3 {
+		t.Fatalf("extract state after layer arrival: %+v", ext)
+	}
+}
+
 func TestKickTriggersSweep(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -284,7 +480,7 @@ func TestKickTriggersSweep(t *testing.T) {
 
 	fake := newFakeOSV(t)
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
-	s := New(db, log, config.VulnScanConfig{OSVURL: fake.srv.URL, Interval: time.Hour})
+	s := New(db, nil, log, config.VulnScanConfig{OSVURL: fake.srv.URL, Interval: time.Hour})
 	s.kickDelay = 10 * time.Millisecond
 	db.SetVersionHook(s.Kick)
 	go s.Run(ctx) // initial sweep sees an empty inventory

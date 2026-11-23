@@ -166,11 +166,13 @@ async function load(view) {
         esc(d.client_ns || d.client_ip || ''),
       ])),
     vulns: () => table(
-      ['Severity','Type','Artifact','Advisory','CVSS','Fixed in','Summary'],
+      ['Severity','Type','Artifact','Package','Advisory','CVSS','Fixed in','Summary'],
       items.map(v => [
         '<span class="sev sev-' + esc(v.severity) + '">' + esc(v.severity) + '</span>',
         '<span class="chip">' + esc(v.type) + '</span>',
-        '<span class="mono">' + esc(v.name) + '@' + esc(v.version) + '</span>',
+        '<span class="mono" title="' + esc(v.version) + '">' + esc(v.name) + '@' +
+          esc(v.version && v.version.startsWith('sha256:') ? v.version.slice(0, 19) + '…' : v.version) + '</span>',
+        v.package ? '<span class="mono">' + esc(v.package) + '</span>' : '<span class="muted">—</span>',
         '<a class="mono" target="_blank" rel="noopener" href="https://osv.dev/vulnerability/' +
           encodeURIComponent(v.vuln_id) + '" title="' + esc(v.aliases) + '">' + esc(v.vuln_id) + '</a>',
         '<td-num>' + (v.cvss_score ? v.cvss_score.toFixed(1) : ''),

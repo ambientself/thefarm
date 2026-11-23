@@ -38,9 +38,15 @@ name the farm has ever seen, including index-only entries no file was served
 for, so it can exceed the version rows list_artifacts returns.
 Package versions in the inventory (npm, pypi, gomod, crates) are scanned
 against the OSV.dev vulnerability database on a cadence and rescanned
-periodically; list_vulnerabilities reports the findings. Versions pulled very
-recently may not be scanned yet, and oci, helm, and generic artifacts are not
-scanned at all (no package-level identity without SBOM extraction), so an
+periodically; list_vulnerabilities reports the findings. Container images are
+scanned too: the farm extracts the packages inside cached image layers (OS
+packages from apk and dpkg databases, Python and Node packages from installed
+metadata; rpm-based distros and Go binaries are not yet read) and scans those
+— list_image_packages shows what was found in an image, and image findings in
+list_vulnerabilities carry the affected package. Only layers clients actually
+pulled through the farm can be read, so an image's scan may be pending or
+partial right after its first pull. Versions pulled very recently may not be
+scanned yet, and helm and generic artifacts are not scanned at all, so an
 empty result is not a clean bill of health for those.
 Policy rules can gate on findings (vulns: <min severity> in a match block);
 check_policy consults them, so its answer can change as scans land. Unscanned
@@ -159,7 +165,7 @@ func New(s *core.Services) *mcp.Server {
 	})
 
 	type listVulnsIn struct {
-		Type        string `json:"type,omitempty" jsonschema:"artifact type filter: npm, pypi, gomod or crates; empty = all scanned types"`
+		Type        string `json:"type,omitempty" jsonschema:"artifact type filter: oci, npm, pypi, gomod or crates; empty = all scanned types"`
 		MinSeverity string `json:"min_severity,omitempty" jsonschema:"drop findings below this bucket: critical, high, medium or low; empty = all"`
 		Query       string `json:"query,omitempty" jsonschema:"substring match on name, upstream, version, advisory id, or aliases"`
 		Limit       int    `json:"limit,omitempty" jsonschema:"max rows (default 50, cap 500)"`
@@ -169,13 +175,51 @@ func New(s *core.Services) *mcp.Server {
 	}
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "list_vulnerabilities",
-		Description: "Known vulnerabilities (from OSV.dev) affecting package versions the cluster has " +
-			"pulled, most severe first: advisory id, CVE aliases, severity, CVSS score, and the fixed " +
-			"version to upgrade to. Covers npm, pypi, gomod, and crates; oci/helm/generic artifacts " +
-			"are not scanned, and very recent pulls may not be scanned yet.",
+		Description: "Known vulnerabilities (from OSV.dev) affecting versions the cluster has pulled, " +
+			"most severe first: advisory id, CVE aliases, severity, CVSS score, and the fixed version " +
+			"to upgrade to. Covers npm, pypi, gomod, crates, and oci images (findings on an image name " +
+			"the affected package inside it); helm/generic artifacts are not scanned, and very recent " +
+			"pulls may not be scanned yet.",
 	}, func(ctx context.Context, _ *mcp.CallToolRequest, in listVulnsIn) (*mcp.CallToolResult, listVulnsOut, error) {
 		items, err := s.Meta.ListVulnFindings(ctx, in.Type, in.MinSeverity, in.Query, clampLimit(in.Limit, 50, 500))
 		return nil, listVulnsOut{Items: items}, err
+	})
+
+	type imagePackagesIn struct {
+		Upstream string `json:"upstream" jsonschema:"upstream registry host key, e.g. docker.io"`
+		Name     string `json:"name" jsonschema:"image name as the farm normalizes it, e.g. library/alpine"`
+		Version  string `json:"version" jsonschema:"tag, or an index/manifest digest (sha256:...)"`
+	}
+	type imagePackagesOut struct {
+		Extract meta.ImageExtract   `json:"extract"`
+		Items   []meta.ImagePackage `json:"items"`
+	}
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "list_image_packages",
+		Description: "The package inventory (SBOM) extracted from a cached container image's layers: OS " +
+			"packages (apk/dpkg) and Python/Node packages, with the OSV ecosystem each was matched " +
+			"under. extract.status says how complete it is: complete, partial or missing-layers " +
+			"(not every layer was pulled through the farm), pending (not yet scanned), or error.",
+	}, func(ctx context.Context, _ *mcp.CallToolRequest, in imagePackagesIn) (*mcp.CallToolResult, imagePackagesOut, error) {
+		if in.Upstream == "" || in.Name == "" || in.Version == "" {
+			return nil, imagePackagesOut{}, fmt.Errorf("upstream, name, and version are required")
+		}
+		id, found, err := s.Meta.ImageVersionID(ctx, in.Upstream, in.Name, in.Version)
+		if err != nil {
+			return nil, imagePackagesOut{}, err
+		}
+		if !found {
+			return nil, imagePackagesOut{}, fmt.Errorf("image not in inventory (has the cluster pulled it through the farm?)")
+		}
+		ext, extracted, err := s.Meta.ImageExtractState(ctx, id)
+		if err != nil {
+			return nil, imagePackagesOut{}, err
+		}
+		if !extracted {
+			ext.Status = "pending"
+		}
+		items, err := s.Meta.ImagePackages(ctx, id)
+		return nil, imagePackagesOut{Extract: ext, Items: items}, err
 	})
 
 	type getPolicyOut struct {

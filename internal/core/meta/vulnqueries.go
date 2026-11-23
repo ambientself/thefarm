@@ -10,13 +10,15 @@ import (
 
 // --- vulnerability scanning ---
 
-// VersionRef identifies one inventory version for the scanner.
+// VersionRef identifies one inventory version for the scanner. Digest is
+// filled only by ImageVersionsToScan, where it keys the cached manifest.
 type VersionRef struct {
 	VersionID int64
 	Type      string
 	Upstream  string
 	Name      string
 	Version   string
+	Digest    string
 }
 
 // VersionsToScan returns up to limit versions of the given artifact types that
@@ -91,10 +93,13 @@ func (d *DB) VulnModified(ctx context.Context, id string) (string, bool, error) 
 	return m, err == nil, err
 }
 
-// VersionVuln is one finding to record against a version.
+// VersionVuln is one finding to record against a version. Package names the
+// package inside an image the finding belongs to; empty for artifact types
+// whose version is the package itself.
 type VersionVuln struct {
 	VulnID       string
 	FixedVersion string
+	Package      string
 }
 
 // SetVersionVulns atomically replaces a version's findings and marks it
@@ -111,9 +116,11 @@ func (d *DB) SetVersionVulns(ctx context.Context, versionID int64, findings []Ve
 		return err
 	}
 	for _, f := range findings {
+		// OR IGNORE: inside one image the same advisory can hit two
+		// packages; the row is per (version, vuln), first one wins.
 		if _, err := tx.ExecContext(ctx,
-			`INSERT INTO version_vulns(version_id, vuln_id, fixed_version) VALUES(?,?,?)`,
-			versionID, f.VulnID, f.FixedVersion); err != nil {
+			`INSERT OR IGNORE INTO version_vulns(version_id, vuln_id, fixed_version, package) VALUES(?,?,?,?)`,
+			versionID, f.VulnID, f.FixedVersion, f.Package); err != nil {
 			return err
 		}
 	}
@@ -132,6 +139,7 @@ type VulnFinding struct {
 	Upstream     string  `json:"upstream"`
 	Name         string  `json:"name"`
 	Version      string  `json:"version"`
+	Package      string  `json:"package,omitempty"`
 	VulnID       string  `json:"vuln_id"`
 	Aliases      string  `json:"aliases,omitempty"`
 	Severity     string  `json:"severity"`
@@ -149,7 +157,7 @@ const severityRank = `CASE w.severity
 func (d *DB) ListVulnFindings(ctx context.Context, typ, minSeverity, q string, limit int) ([]VulnFinding, error) {
 	minRank := map[string]int{"critical": 4, "high": 3, "medium": 2, "low": 1}[minSeverity]
 	rows, err := d.sql.QueryContext(ctx, `
-		SELECT a.type, a.upstream, a.name, v.version, w.id, w.aliases, w.severity, w.cvss_score, w.summary, vv.fixed_version
+		SELECT a.type, a.upstream, a.name, v.version, vv.package, w.id, w.aliases, w.severity, w.cvss_score, w.summary, vv.fixed_version
 		FROM version_vulns vv
 		JOIN versions v ON v.id = vv.version_id
 		JOIN artifacts a ON a.id = v.artifact_id
@@ -167,7 +175,7 @@ func (d *DB) ListVulnFindings(ctx context.Context, typ, minSeverity, q string, l
 	out := []VulnFinding{}
 	for rows.Next() {
 		var f VulnFinding
-		if err := rows.Scan(&f.Type, &f.Upstream, &f.Name, &f.Version, &f.VulnID, &f.Aliases,
+		if err := rows.Scan(&f.Type, &f.Upstream, &f.Name, &f.Version, &f.Package, &f.VulnID, &f.Aliases,
 			&f.Severity, &f.CVSSScore, &f.Summary, &f.FixedVersion); err != nil {
 			return nil, err
 		}
@@ -176,15 +184,23 @@ func (d *DB) ListVulnFindings(ctx context.Context, typ, minSeverity, q string, l
 	return out, rows.Err()
 }
 
+// versionMatch matches a request's version string against a version row:
+// the version itself (tags, package versions), the row's own digest (OCI
+// index/manifest-by-digest pulls), or any blob linked to the row (a platform
+// manifest pulled by digest resolves to its tag's version row).
+const versionMatch = `(v.version=?4 OR (?4 != '' AND (v.digest=?4 OR EXISTS(
+	SELECT 1 FROM version_blobs vb WHERE vb.version_id=v.id AND vb.blob_digest=?4))))`
+
 // WorstVuln implements core.VulnLookup: the highest-severity finding for a
 // (type, upstream, name, version), and whether that version was ever scanned.
+// version may also be an OCI digest; see versionMatch.
 func (d *DB) WorstVuln(ctx context.Context, typ, upstream, name, version string) (severity, vulnID string, scanned bool, err error) {
 	err = d.sql.QueryRowContext(ctx, `
 		SELECT EXISTS(
 			SELECT 1 FROM scan_state s
 			JOIN versions v ON v.id = s.version_id
 			JOIN artifacts a ON a.id = v.artifact_id
-			WHERE a.type=?1 AND a.upstream=?2 AND a.name=?3 AND v.version=?4)`,
+			WHERE a.type=?1 AND a.upstream=?2 AND a.name=?3 AND `+versionMatch+`)`,
 		typ, upstream, name, version).Scan(&scanned)
 	if err != nil {
 		return "", "", false, err
@@ -195,7 +211,7 @@ func (d *DB) WorstVuln(ctx context.Context, typ, upstream, name, version string)
 		JOIN versions v ON v.id = vv.version_id
 		JOIN artifacts a ON a.id = v.artifact_id
 		JOIN vulns w ON w.id = vv.vuln_id
-		WHERE a.type=?1 AND a.upstream=?2 AND a.name=?3 AND v.version=?4
+		WHERE a.type=?1 AND a.upstream=?2 AND a.name=?3 AND `+versionMatch+`
 		ORDER BY `+severityRank+` DESC, w.cvss_score DESC LIMIT 1`,
 		typ, upstream, name, version).Scan(&severity, &vulnID)
 	if errors.Is(err, sql.ErrNoRows) {

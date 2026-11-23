@@ -52,10 +52,12 @@ version; `limit` caps rows (default 200, cap 1000).
 Known vulnerabilities (from [OSV.dev](https://osv.dev)) affecting package
 versions in the inventory, most severe first. Findings block pulls only when
 the policy says so (a `vulns: <severity>` rule — see the README's policy
-section); otherwise they are report-only. Covers `npm`, `pypi`, `gomod`, and `crates`; `oci`, `helm`, and
-`generic` artifacts are not scanned, and versions pulled very recently may not
-be scanned yet (sweeps run on `vulnscan.interval`, rescans on
-`vulnscan.rescan`).
+section); otherwise they are report-only. Covers `npm`, `pypi`, `gomod`,
+`crates`, and `oci` (container images, via SBOM extraction from cached
+layers — findings on an image carry a `package` field naming the affected
+package inside it); `helm` and `generic` artifacts are not scanned, and
+versions pulled very recently may not be scanned yet (sweeps run on
+`vulnscan.interval`, rescans on `vulnscan.rescan`).
 
 Query parameters:
 - `type` — artifact type filter
@@ -63,9 +65,25 @@ Query parameters:
 - `q` — substring match on name, upstream, version, advisory id, aliases
 - `limit` — max rows (default 200, cap 1000)
 
-Fields: `type`, `upstream`, `name`, `version`, `vuln_id` (OSV id),
-`aliases` (comma-joined, mostly CVEs), `severity`, `cvss_score`, `summary`,
-`fixed_version` (best-effort "upgrade to" hint).
+Fields: `type`, `upstream`, `name`, `version`, `package` (image findings
+only), `vuln_id` (OSV id), `aliases` (comma-joined, mostly CVEs), `severity`,
+`cvss_score`, `summary`, `fixed_version` (best-effort "upgrade to" hint).
+
+## GET /api/v1/image-packages
+
+The package inventory (SBOM) extracted from a cached container image's
+layers: OS packages (apk/dpkg) and Python/Node packages, each with the OSV
+ecosystem it was matched under.
+
+Query parameters: `upstream` (registry host key), `name` (normalized image
+name, e.g. `library/alpine`), `version` (a tag, or an index/manifest digest).
+
+The response carries `extract` — `status` (`complete`, `partial`,
+`missing-layers`, `pending`, `error`), `detail`, `package_count`,
+`extracted_at` — and `items`. Only layers clients actually pulled through the
+farm can be read, so a fresh or partially pulled image reports
+`missing-layers`/`partial`; the scan completes automatically as layers
+arrive. 404 means the image is not in the inventory at all.
 
 ## MCP server
 
@@ -84,7 +102,8 @@ Tools (all read-only):
 | `list_pulls` | recent pulls with cache outcome and client identity |
 | `list_policy_decisions` | recent verdicts per rule (`denied_only` filter) |
 | `check_policy` | dry-run: would this type/upstream/name/version be allowed, and which rule decides? Nothing is fetched or recorded. Vuln-aware: `vulns:` rules consult the findings, so a denied answer may name an advisory. |
-| `list_vulnerabilities` | OSV findings over the inventory (type / min_severity / query filters) |
+| `list_vulnerabilities` | OSV findings over the inventory, images included (type / min_severity / query filters) |
+| `list_image_packages` | the SBOM extracted from a cached image's layers, with extraction status |
 | `get_policy` | the live policy YAML |
 | `store_usage` | cache totals and artifact counts per type |
 
@@ -111,6 +130,7 @@ stability contract is Prometheus's own naming rules). Notable series:
 | `thefarm_blob_store_bytes` / `_blobs` | — | tracked cache usage |
 | `thefarm_gc_evicted_blobs_total` / `_bytes_total` | — | cache eviction work |
 | `thefarm_vuln_findings` | `severity` | current findings over the inventory |
+| `thefarm_image_extracts_total` | `status` | image SBOM extractions by outcome |
 | `thefarm_vuln_scanned_versions_total` | — | versions checked against OSV |
 | `thefarm_vuln_osv_errors_total` | — | failed OSV API calls |
 | `thefarm_inventory_dropped_events_total` | — | inventory events dropped under pressure |

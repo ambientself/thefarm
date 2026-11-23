@@ -36,6 +36,41 @@ func Routes(s *core.Services) chi.Router {
 			qp.Get("type"), qp.Get("severity"), qp.Get("q"), limitParam(req, 200, 1000))
 		writeJSON(w, items, err)
 	})
+	// The extracted package inventory (SBOM) of one cached image.
+	// version may be a tag, an index/manifest digest, or a linked digest.
+	r.Get("/image-packages", func(w http.ResponseWriter, req *http.Request) {
+		qp := req.URL.Query()
+		upstream, name, version := qp.Get("upstream"), qp.Get("name"), qp.Get("version")
+		ctx := req.Context()
+		w.Header().Set("Content-Type", "application/json")
+		id, found, err := s.Meta.ImageVersionID(ctx, upstream, name, version)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]string{"error": "internal error"})
+			return
+		}
+		if !found {
+			w.WriteHeader(http.StatusNotFound)
+			json.NewEncoder(w).Encode(map[string]string{"error": "image not in inventory"})
+			return
+		}
+		ext, extracted, err := s.Meta.ImageExtractState(ctx, id)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]string{"error": "internal error"})
+			return
+		}
+		if !extracted {
+			ext.Status = "pending" // known image, scanner has not reached it yet
+		}
+		pkgs, err := s.Meta.ImagePackages(ctx, id)
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			json.NewEncoder(w).Encode(map[string]string{"error": "internal error"})
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"extract": ext, "items": pkgs})
+	})
 	return r
 }
 

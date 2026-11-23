@@ -1,11 +1,11 @@
 // Package vuln scans the inventory against the OSV.dev vulnerability
-// database. The inventory already names exactly what a scan needs —
-// (ecosystem, name, version) for every package the cluster pulled — so no
-// agents, lockfiles, or SBOMs are involved. Findings are report-only: they
-// never block a pull.
-//
-// Container images, Helm charts, and generic artifacts are not scanned: they
-// have no package-level identity without SBOM extraction (a later milestone).
+// database. For package types the inventory already names exactly what a
+// scan needs — (ecosystem, name, version) for every package the cluster
+// pulled. Container images are scanned through the internal/core/image
+// extractor: the packages inside cached layers, attributed back to the
+// image's version row so vulns: policy rules gate images like anything else.
+// Helm charts and generic artifacts have no package identity and are not
+// scanned.
 package vuln
 
 import (
@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sort"
 	"strings"
 	"time"
 
@@ -23,7 +24,11 @@ import (
 	gocvss31 "github.com/pandatix/go-cvss/31"
 	gocvss40 "github.com/pandatix/go-cvss/40"
 
+	"github.com/opencontainers/go-digest"
+
 	"github.com/ambientself/thefarm/internal/config"
+	"github.com/ambientself/thefarm/internal/core"
+	"github.com/ambientself/thefarm/internal/core/image"
 	"github.com/ambientself/thefarm/internal/core/meta"
 	"github.com/ambientself/thefarm/internal/metrics"
 )
@@ -52,9 +57,18 @@ func osvVersion(typ, v string) string {
 
 const batchSize = 500
 
+// imageBatch bounds how many images one sweep iteration extracts; layer
+// unpacking is far heavier than a package query.
+const imageBatch = 25
+
+// extractorVersion is folded into the layer hash: bumping it forces
+// re-extraction of every image after a parser upgrade.
+const extractorVersion = "1"
+
 // Scanner periodically checks inventory versions against OSV.
 type Scanner struct {
 	db        *meta.DB
+	store     core.Store // nil disables image scanning
 	log       *slog.Logger
 	client    *http.Client
 	baseURL   string
@@ -62,12 +76,18 @@ type Scanner struct {
 	rescan    time.Duration
 	kick      chan struct{}
 	kickDelay time.Duration // settle time after a kick before sweeping
+	limits    image.Limits
 }
 
 // New builds a scanner from config, applying defaults for zero values.
-func New(db *meta.DB, log *slog.Logger, cfg config.VulnScanConfig) *Scanner {
+// store may be nil (or cfg.Images false) to skip image SBOM extraction.
+func New(db *meta.DB, store core.Store, log *slog.Logger, cfg config.VulnScanConfig) *Scanner {
+	if cfg.Images != nil && !*cfg.Images {
+		store = nil
+	}
 	s := &Scanner{
 		db:        db,
+		store:     store,
 		log:       log,
 		client:    &http.Client{Timeout: 30 * time.Second},
 		baseURL:   strings.TrimSuffix(cfg.OSVURL, "/"),
@@ -75,6 +95,7 @@ func New(db *meta.DB, log *slog.Logger, cfg config.VulnScanConfig) *Scanner {
 		rescan:    cfg.Rescan,
 		kick:      make(chan struct{}, 1),
 		kickDelay: 2 * time.Second,
+		limits:    image.Limits{MaxLayerBytes: int64(cfg.MaxLayerBytes)},
 	}
 	if s.baseURL == "" {
 		s.baseURL = "https://api.osv.dev"
@@ -148,7 +169,13 @@ func (s *Scanner) Sweep(ctx context.Context) (scanned, findings int64, err error
 		if len(refs) == 0 {
 			break
 		}
-		hits, err := s.queryBatch(ctx, refs)
+		queries := make([]osvQuery, len(refs))
+		for i, r := range refs {
+			queries[i] = osvQuery{
+				Ecosystem: ecosystems[r.Type], Name: r.Name, Version: osvVersion(r.Type, r.Version),
+			}
+		}
+		hits, err := s.osvQueries(ctx, queries)
 		if err != nil {
 			// Whole batch failed (OSV unreachable); versions stay unscanned.
 			metrics.VulnOSVErrors.Inc()
@@ -192,8 +219,169 @@ func (s *Scanner) Sweep(ctx context.Context) (scanned, findings int64, err error
 			break // every version in the batch failed; don't spin
 		}
 	}
+	is, ifound, err := s.sweepImages(ctx, cutoff, records)
+	scanned += is
+	findings += ifound
 	s.updateGauges(ctx)
-	return scanned, findings, nil
+	return scanned, findings, err
+}
+
+// sweepImages scans every OCI image version due for a (re)scan: extract (or
+// reuse) the package inventory from its cached layers, query OSV per package,
+// and attribute findings back to the image's version row. Images whose layers
+// are not all cached are still marked scanned (fail-open, like any unscanned
+// version) with the extraction status recorded; new content arriving for the
+// version invalidates the scan state, so they are retried promptly.
+func (s *Scanner) sweepImages(ctx context.Context, cutoff int64, records map[string]*osvRecord) (scanned, findings int64, err error) {
+	if s.store == nil {
+		return 0, 0, nil
+	}
+	for {
+		refs, err := s.db.ImageVersionsToScan(ctx, cutoff, imageBatch)
+		if err != nil {
+			return scanned, findings, err
+		}
+		if len(refs) == 0 {
+			return scanned, findings, nil
+		}
+		progress := false
+		for _, ref := range refs {
+			n, ok, err := s.scanImage(ctx, ref, records)
+			if err != nil {
+				metrics.VulnOSVErrors.Inc()
+				return scanned, findings, err // OSV unreachable; stop the sweep
+			}
+			if !ok {
+				continue // advisory fetch failed; image stays due
+			}
+			progress = true
+			scanned++
+			findings += n
+			metrics.VulnScannedVersions.Inc()
+		}
+		if !progress {
+			return scanned, findings, nil
+		}
+	}
+}
+
+// scanImage handles one image version. ok=false means an advisory fetch
+// failed and the image should stay due; err means OSV itself is unreachable.
+func (s *Scanner) scanImage(ctx context.Context, ref meta.VersionRef, records map[string]*osvRecord) (int64, bool, error) {
+	pkgs, err := s.imagePackages(ctx, ref)
+	if err != nil {
+		return 0, false, err
+	}
+	queries := make([]osvQuery, len(pkgs))
+	for i, p := range pkgs {
+		queries[i] = osvQuery{Ecosystem: p.Ecosystem, Name: p.Name, Version: p.Version}
+	}
+	hits, err := s.osvQueries(ctx, queries)
+	if err != nil {
+		return 0, false, err
+	}
+	var vv []meta.VersionVuln
+	for i, p := range pkgs {
+		recs := []*osvRecord{}
+		for _, hit := range hits[i] {
+			rec := s.record(ctx, records, hit.ID)
+			if rec == nil {
+				return 0, false, nil
+			}
+			recs = append(recs, rec)
+		}
+		for _, rec := range dedupeAliases(recs) {
+			vv = append(vv, meta.VersionVuln{
+				VulnID:       rec.ID,
+				FixedVersion: fixedVersion(rec, p.Ecosystem, p.Name),
+				Package:      p.Name,
+			})
+		}
+	}
+	if err := s.db.SetVersionVulns(ctx, ref.VersionID, vv); err != nil {
+		return 0, false, err
+	}
+	if len(vv) > 0 {
+		s.log.Warn("vulnerable image in inventory",
+			"name", ref.Name, "version", ref.Version, "digest", ref.Digest, "vulns", len(vv))
+	}
+	return int64(len(vv)), true, nil
+}
+
+// imagePackages returns the package inventory for an image version, reusing
+// the stored extraction when the resolved layer set is unchanged. It records
+// the extraction outcome either way. On extraction failure it falls back to
+// whatever packages were stored before (better stale than blind, e.g. after
+// GC evicted a layer).
+func (s *Scanner) imagePackages(ctx context.Context, ref meta.VersionRef) ([]meta.ImagePackage, error) {
+	d, err := digest.Parse(ref.Digest)
+	if err != nil {
+		s.recordExtract(ctx, ref.VersionID, "", "error", fmt.Sprintf("bad manifest digest %q", ref.Digest), 0)
+		return s.db.ImagePackages(ctx, ref.VersionID)
+	}
+	status, detail := "complete", ""
+	var platforms []image.Platform
+	missing := 0
+	if ok, herr := s.store.Has(ctx, d); herr != nil {
+		return nil, herr
+	} else if !ok {
+		status, detail = "missing-layers", "manifest not cached"
+	} else if platforms, missing, err = image.Resolve(ctx, s.store, d); err != nil {
+		status, detail = "error", err.Error()
+	}
+	if status != "complete" {
+		s.recordExtract(ctx, ref.VersionID, "", status, detail, 0)
+		return s.db.ImagePackages(ctx, ref.VersionID)
+	}
+	hash := layerHash(platforms)
+	if prev, ok, err := s.db.ImageExtractState(ctx, ref.VersionID); err == nil && ok &&
+		prev.LayerHash == hash && prev.Status == "complete" {
+		return s.db.ImagePackages(ctx, ref.VersionID) // unchanged; reuse
+	}
+	res := image.Extract(ctx, s.store, platforms, s.limits)
+	detail = strings.Join(res.Notes, "; ")
+	switch {
+	case res.Extracted == 0:
+		s.recordExtract(ctx, ref.VersionID, hash, "missing-layers", detail, 0)
+		return s.db.ImagePackages(ctx, ref.VersionID)
+	case missing > 0 || res.Skipped > 0:
+		status = "partial"
+	}
+	pkgs := make([]meta.ImagePackage, len(res.Packages))
+	for i, p := range res.Packages {
+		pkgs[i] = meta.ImagePackage{Ecosystem: p.Ecosystem, Name: p.Name, Version: p.Version}
+	}
+	if err := s.db.SetImagePackages(ctx, ref.VersionID, pkgs); err != nil {
+		return nil, err
+	}
+	s.recordExtract(ctx, ref.VersionID, hash, status, detail, len(pkgs))
+	s.log.Info("image packages extracted",
+		"name", ref.Name, "version", ref.Version, "packages", len(pkgs), "status", status)
+	return pkgs, nil
+}
+
+func (s *Scanner) recordExtract(ctx context.Context, versionID int64, hash, status, detail string, n int) {
+	metrics.ImageExtracts.WithLabelValues(status).Inc()
+	if err := s.db.UpsertImageExtract(ctx, meta.ImageExtract{
+		VersionID: versionID, LayerHash: hash, Status: status, Detail: detail, PackageCount: n,
+	}); err != nil {
+		s.log.Warn("record image extract failed", "version_id", versionID, "err", err)
+	}
+}
+
+// layerHash fingerprints the resolved platform set so an unchanged image is
+// not unpacked twice. extractorVersion is folded in to invalidate on parser
+// upgrades.
+func layerHash(platforms []image.Platform) string {
+	var parts []string
+	for _, p := range platforms {
+		parts = append(parts, p.ManifestDigest.String())
+		for _, l := range p.Layers {
+			parts = append(parts, l.Digest.String())
+		}
+	}
+	sort.Strings(parts)
+	return digest.FromString(extractorVersion + "\n" + strings.Join(parts, "\n")).String()
 }
 
 func (s *Scanner) updateGauges(ctx context.Context) {
@@ -213,8 +401,29 @@ type osvHit struct {
 	Modified string `json:"modified"`
 }
 
-// queryBatch asks OSV about each ref, returning hits aligned with refs.
-func (s *Scanner) queryBatch(ctx context.Context, refs []meta.VersionRef) ([][]osvHit, error) {
+// osvQuery is one (package, version) question for OSV.
+type osvQuery struct {
+	Ecosystem string
+	Name      string
+	Version   string
+}
+
+// osvQueries asks OSV about each query, chunking into querybatch calls of at
+// most batchSize, returning hits aligned with queries.
+func (s *Scanner) osvQueries(ctx context.Context, queries []osvQuery) ([][]osvHit, error) {
+	hits := make([][]osvHit, 0, len(queries))
+	for start := 0; start < len(queries); start += batchSize {
+		end := min(start+batchSize, len(queries))
+		h, err := s.postQueryBatch(ctx, queries[start:end])
+		if err != nil {
+			return nil, err
+		}
+		hits = append(hits, h...)
+	}
+	return hits, nil
+}
+
+func (s *Scanner) postQueryBatch(ctx context.Context, queries []osvQuery) ([][]osvHit, error) {
 	type pkg struct {
 		Name      string `json:"name"`
 		Ecosystem string `json:"ecosystem"`
@@ -226,10 +435,10 @@ func (s *Scanner) queryBatch(ctx context.Context, refs []meta.VersionRef) ([][]o
 	var body struct {
 		Queries []query `json:"queries"`
 	}
-	for _, r := range refs {
+	for _, q := range queries {
 		body.Queries = append(body.Queries, query{
-			Package: pkg{Name: r.Name, Ecosystem: ecosystems[r.Type]},
-			Version: osvVersion(r.Type, r.Version),
+			Package: pkg{Name: q.Name, Ecosystem: q.Ecosystem},
+			Version: q.Version,
 		})
 	}
 	b, err := json.Marshal(body)
@@ -258,15 +467,15 @@ func (s *Scanner) queryBatch(ctx context.Context, refs []meta.VersionRef) ([][]o
 	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
 		return nil, err
 	}
-	if len(out.Results) != len(refs) {
-		return nil, fmt.Errorf("osv querybatch: %d results for %d queries", len(out.Results), len(refs))
+	if len(out.Results) != len(queries) {
+		return nil, fmt.Errorf("osv querybatch: %d results for %d queries", len(out.Results), len(queries))
 	}
-	hits := make([][]osvHit, len(refs))
+	hits := make([][]osvHit, len(queries))
 	for i, r := range out.Results {
 		hits[i] = r.Vulns
 		if r.NextPageToken != "" {
 			s.log.Warn("osv returned paginated vulns for a version query; extra pages ignored",
-				"name", refs[i].Name, "version", refs[i].Version)
+				"name", queries[i].Name, "version", queries[i].Version)
 		}
 	}
 	return hits, nil
