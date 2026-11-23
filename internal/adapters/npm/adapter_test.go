@@ -16,12 +16,14 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/opencontainers/go-digest"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/ambientself/thefarm/internal/config"
 	"github.com/ambientself/thefarm/internal/core"
+	"github.com/ambientself/thefarm/internal/core/bundle"
 	"github.com/ambientself/thefarm/internal/core/cas"
 	"github.com/ambientself/thefarm/internal/core/meta"
 	"github.com/ambientself/thefarm/internal/core/policy"
@@ -169,6 +171,82 @@ func newFarm(t *testing.T) *farm {
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
 	return &farm{srv: srv, db: db, store: store, fake: fake}
+}
+
+// TestAirGapOfflineServing is the air-gap round trip end to end: farm A
+// pulls from the registry, a bundle crosses the gap, and offline farm B —
+// which has no route to any upstream — serves the same content from the
+// import, past every TTL, while true misses fail fast.
+func TestAirGapOfflineServing(t *testing.T) {
+	ctx := context.Background()
+	a := newFarm(t)
+	get(t, a.srv.URL+"/npm/fake.npm/left-pad", nil)
+	res, body := get(t, a.srv.URL+"/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz", nil)
+	if res.StatusCode != http.StatusOK || !bytes.Equal(body, a.fake.tarball) {
+		t.Fatalf("farm A tarball pull: %d", res.StatusCode)
+	}
+
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	var buf bytes.Buffer
+	if _, err := bundle.Export(ctx, a.db, a.store, &buf, log); err != nil {
+		t.Fatal(err)
+	}
+
+	// Farm B: offline, no upstream overrides at all — any dial would fail.
+	dir := t.TempDir()
+	dbB, err := meta.Open(filepath.Join(dir, "b.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { dbB.Close() })
+	storeB := cas.NewMem()
+	if _, err := bundle.Import(ctx, dbB, storeB, &buf, log); err != nil {
+		t.Fatal(err)
+	}
+	policyPath := filepath.Join(dir, "policy.yaml")
+	os.WriteFile(policyPath, []byte(testPolicy), 0o644)
+	engine, err := policy.New(policyPath, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engine.SetVulnLookup(dbB)
+	cfgB := config.Default()
+	cfgB.Offline = true
+	cfgB.TagTTL = -time.Second // every mutable pointer is stale by wall clock
+	resolver := upstream.NewResolver(nil, log)
+	resolver.SetOffline()
+	servicesB := &core.Services{
+		Store: storeB, Meta: dbB, Policy: engine, Inventory: syncRecorder{dbB},
+		Upstreams: resolver, Flight: &singleflight.Group{}, Log: log, Config: cfgB,
+	}
+	srvB := httptest.NewServer(server.New(servicesB, []core.ProtocolAdapter{New()}, kubeid.Noop{}))
+	t.Cleanup(srvB.Close)
+
+	before := a.fake.packumentGets.Load() + a.fake.tarballGets.Load()
+
+	// The packument serves from the imported pointer despite being stale,
+	// with tarball URLs rewritten to B's own base.
+	res, body = get(t, srvB.URL+"/npm/fake.npm/left-pad", nil)
+	if res.StatusCode != http.StatusOK {
+		t.Fatalf("offline packument: %d %s", res.StatusCode, body)
+	}
+	if want := srvB.URL + "/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz"; !strings.Contains(string(body), want) {
+		t.Fatalf("packument not rewritten to B: want %s in %s", want, body)
+	}
+	res, body = get(t, srvB.URL+"/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz", nil)
+	if res.StatusCode != http.StatusOK || !bytes.Equal(body, a.fake.tarball) {
+		t.Fatalf("offline tarball: %d", res.StatusCode)
+	}
+
+	// A true miss fails fast and names offline mode.
+	res, body = get(t, srvB.URL+"/npm/fake.npm/never-exported", nil)
+	if res.StatusCode != http.StatusBadGateway {
+		t.Fatalf("offline miss: %d %s", res.StatusCode, body)
+	}
+
+	if after := a.fake.packumentGets.Load() + a.fake.tarballGets.Load(); after != before {
+		t.Fatalf("offline farm reached the registry: %d -> %d upstream gets", before, after)
+	}
 }
 
 func get(t *testing.T, url string, header map[string]string) (*http.Response, []byte) {

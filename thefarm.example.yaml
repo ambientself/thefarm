@@ -24,6 +24,12 @@ s3:
   use_path_style: true   # required by local emulators
   create_bucket: true    # create the bucket at startup (dev convenience)
 
+# Air-gapped operation: serve only what was imported from a bundle
+# (`thefarm import`). Cached content never expires, misses fail fast instead
+# of dialing upstreams, and the OSV scanner stays off (imported findings
+# still drive vulns: policy rules). See the README's Air-gap section.
+# offline: true
+
 # Per-upstream overrides and credentials. A bare string is a base-URL
 # override; a mapping adds credentials (username/password are ${ENV}-expanded,
 # so secrets stay out of the file). Docker Hub credentials raise the anonymous

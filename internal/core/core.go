@@ -8,6 +8,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -157,6 +158,12 @@ func (s *Services) LivePointer(ctx context.Context, key string) (*meta.Pointer, 
 	ptr, err := s.Meta.GetPointer(ctx, key)
 	if err != nil || ptr == nil {
 		return ptr, err
+	}
+	if s.Config.Offline {
+		// Nothing can be revalidated across an air gap: what the farm has
+		// (typically an imported bundle) is final, so pointers never expire.
+		ptr.FetchedAt = 0
+		ptr.TTLSeconds = math.MaxInt64
 	}
 	has, err := s.Store.Has(ctx, digest.Digest(ptr.BlobDigest))
 	if err != nil {

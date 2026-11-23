@@ -32,9 +32,10 @@ type Resolver struct {
 	hosts map[string]config.UpstreamConfig
 	log   *slog.Logger
 
-	mu   sync.Mutex
-	oci  map[string]*ociUpstream
-	http map[string]*httpUpstream
+	mu      sync.Mutex
+	offline bool
+	oci     map[string]*ociUpstream
+	http    map[string]*httpUpstream
 }
 
 // NewResolver builds a resolver. hosts may be nil.
@@ -46,6 +47,18 @@ func NewResolver(hosts map[string]config.UpstreamConfig, log *slog.Logger) *Reso
 		http:  map[string]*httpUpstream{},
 	}
 }
+
+// SetOffline makes every Resolve fail immediately with a clear error: on an
+// air-gapped farm a cache miss is final, and callers should not burn retries
+// dialing upstreams that cannot exist.
+func (r *Resolver) SetOffline() {
+	r.mu.Lock()
+	r.offline = true
+	r.mu.Unlock()
+}
+
+// ErrOffline is returned by Resolve on an offline farm.
+var ErrOffline = fmt.Errorf("farm is offline (offline: true); content not in the imported cache")
 
 // Overrides is a convenience (used widely in tests) building a host config
 // map out of plain base-URL overrides.
@@ -61,6 +74,12 @@ func Overrides(m map[string]string) map[string]config.UpstreamConfig {
 func (r *Resolver) Resolve(artifactType, hostKey string) (core.Upstream, error) {
 	if strings.ContainsAny(hostKey, "/\\@ ") || hostKey == "" {
 		return nil, fmt.Errorf("invalid upstream host %q", hostKey)
+	}
+	r.mu.Lock()
+	offline := r.offline
+	r.mu.Unlock()
+	if offline {
+		return nil, ErrOffline
 	}
 	switch artifactType {
 	case "oci":

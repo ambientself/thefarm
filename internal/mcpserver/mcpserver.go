@@ -54,7 +54,11 @@ versions pass such rules (fail open), so the first pull of a brand-new
 version may succeed and later pulls be denied. The policy file can waive
 specific advisories (a top-level exemptions list, visible via get_policy):
 exempted findings still appear in list_vulnerabilities but never gate, so a
-finding in a report does not always mean pulls are blocked.`
+finding in a report does not always mean pulls are blocked.
+A farm may run offline (air-gapped), serving a bundle imported from a
+connected farm: its inventory, findings, and image SBOMs came with the
+bundle, "not in cache" is final rather than transient, and findings update
+only when a newer bundle is imported.`
 
 // Handler returns the /mcp HTTP handler over the shared services.
 func Handler(s *core.Services) http.Handler {

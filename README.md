@@ -102,6 +102,15 @@ Working end to end today:
   but recording it kicks the scanner, so the window is seconds — the
   second pull is denied.
 
+- **Air-gap export/import**: `thefarm export` streams everything needed to
+  serve — the CAS and the serving metadata (inventory, cache pointers, OSV
+  advisories and findings, image SBOMs) — into one verified `.tar.zst`
+  bundle; `thefarm import` merges it into another farm. With `offline: true`
+  the importing farm serves its cluster with no internet: cached content
+  never expires, misses fail fast with a clear error, and `vulns:` policy
+  rules keep gating on the imported findings — vulnerability policy works
+  where OSV is unreachable. Local history (pulls, decisions) stays local.
+
 Plus policy enforcement, the inventory API, and the UI across all of them.
 See the roadmap at the bottom.
 
@@ -197,6 +206,40 @@ An exempted advisory stops counting for `vulns:` gating farm-wide (the gate
 falls through to the next-worst finding), but stays visible in
 `/api/v1/vulns`, the UI, and MCP reports. The reason is required.
 
+## Air-gap
+
+On the connected side, export the farm; on the disconnected side, import it
+and run offline:
+
+```bash
+thefarm export --config thefarm.yaml -o farm.tar.zst
+```
+
+```bash
+thefarm import --config thefarm.yaml farm.tar.zst
+```
+
+The bundle is a zstd-compressed tar: metadata as JSONL keyed by natural
+names (never row ids, so bundles move between farms), then every cached blob
+by digest. Import verifies each blob against its digest and refuses a
+tampered bundle; re-importing is a no-op, and incremental refreshes are just
+newer exports imported on top. Index documents (packuments, Helm indexes)
+are stored raw and rewritten per request, so the offline farm's own
+`external_url` appears in what clients see.
+
+The offline farm sets:
+
+```yaml
+offline: true
+```
+
+which makes cached content final (pointers never expire), fails cache misses
+fast with an explicit offline error instead of dialing upstreams, and keeps
+the OSV scanner off while imported findings continue to drive `vulns:`
+policy rules. Export covers only what clients actually pulled through the
+connected farm — prime it by pulling the dependency set you need (image
+layers included) before exporting.
+
 ## API
 
 `/api/v1` is a stable, versioned JSON surface meant for automation and AI
@@ -228,5 +271,5 @@ serve path.
 - ~~Vulnerability scanning over the inventory (OSV.dev)~~ ✓
 - ~~Policy rules over vuln findings (`vulns: high`)~~ ✓
 - ~~Image-content scanning (SBOM extraction from cached layers)~~ ✓
-- Later: rpm package databases and Go binary build info in image scans,
-  air-gap export/import
+- ~~Air-gap export/import + offline mode~~ ✓
+- Later: rpm package databases and Go binary build info in image scans

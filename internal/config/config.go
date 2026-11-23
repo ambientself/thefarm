@@ -142,6 +142,11 @@ type Config struct {
 	GC          GCConfig                  `yaml:"gc"`
 	VulnScan    VulnScanConfig            `yaml:"vulnscan"`
 	TagTTL      time.Duration             `yaml:"tag_ttl"` // freshness window for mutable refs (tags)
+
+	// Offline runs the farm air-gapped, typically over an imported bundle:
+	// cached pointers never expire, upstreams are never dialed (misses fail
+	// fast with a clear error), and the OSV scanner stays off.
+	Offline bool `yaml:"offline"`
 }
 
 // Default returns the built-in defaults.
