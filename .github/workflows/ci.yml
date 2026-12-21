@@ -5,12 +5,42 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
+# A new push to a pull request cancels that pull request's run in progress. A push to main gets
+# a group of its own, keyed by its commit, so every commit that lands on main gets a finished
+# result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Actions are pinned to full commit SHAs, with the release tag in a trailing comment.
 jobs:
   test:
-    runs-on: ubuntu-latest
+    name: Format, vet, build, and test
+    runs-on: ubicloud-standard-2
+    timeout-minutes: 20
+    services:
+      # Floci, an S3 emulator on plain HTTP, so the CAS tests in internal/core/cas run against a
+      # real S3 API instead of skipping. Pinned by the digest of the multi-arch index for this
+      # tag; bump the tag and the digest together by hand.
+      floci:
+        image: floci/floci:2.7.0@sha256:a1e100040c3930a17ac3cf475a26688bd9c11b87ddfed37a3064259312338687
+        ports:
+          - 4566:4566
+    env:
+      AWS_ENDPOINT_URL: http://localhost:4566
+      AWS_REGION: us-east-1
+      # Dummies for the emulator, which accepts any key. Not credentials.
+      AWS_ACCESS_KEY_ID: test
+      AWS_SECRET_ACCESS_KEY: test
+      AWS_EC2_METADATA_DISABLED: "true"
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
       - name: gofmt
@@ -21,7 +51,62 @@ jobs:
         run: go vet ./...
       - name: build
         run: go build ./...
-      # CAS tests against a real S3 API skip without AWS_ENDPOINT_URL; the
-      # rest of the suite runs on sqlite + the in-memory store.
+      - name: Wait for the S3 emulator
+        run: |
+          for i in $(seq 30); do
+            curl -fsS -o /dev/null "$AWS_ENDPOINT_URL/" && exit 0
+            sleep 1
+          done
+          echo "the S3 emulator did not answer on $AWS_ENDPOINT_URL"
+          exit 1
       - name: test
-        run: go test ./...
+        run: go test -race ./...
+      # A CAS test with no endpoint says SKIP and passes. Here that would mean S3 went untested,
+      # so this fails if any skipped, or if the s3 subtests did not run.
+      - name: CAS tests ran against S3
+        run: |
+          set -o pipefail
+          go test -race -count=1 -v ./internal/core/cas/ 2>&1 | tee cas-output.txt
+          if grep -q -- '--- SKIP' cas-output.txt; then
+            echo "a CAS test was skipped, so AWS_ENDPOINT_URL did not reach it"
+            exit 1
+          fi
+          if ! grep -q -- '--- PASS: TestPutGetRoundtrip/s3' cas-output.txt; then
+            echo "the S3-backed CAS tests did not run"
+            exit 1
+          fi
+
+  image:
+    name: Docker image and Helm chart
+    runs-on: ubicloud-standard-2
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the image
+        run: docker build -t thefarm:ci .
+      # With no arguments the image must serve on the port it exposes. Startup touches no S3
+      # (no create_bucket), so no emulator is needed for /healthz.
+      - name: The image serves on its exposed port
+        run: |
+          docker image inspect thefarm:ci --format '{{json .Config.ExposedPorts}}' | grep -q '"5050/tcp"'
+          docker run -d --name farm -p 127.0.0.1:5050:5050 thefarm:ci
+          for i in $(seq 30); do
+            if curl -fsS http://127.0.0.1:5050/healthz; then echo; exit 0; fi
+            sleep 1
+          done
+          docker logs farm
+          exit 1
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v3.19.0
+      - name: helm lint
+        run: helm lint --strict deploy/helm/thefarm
+      # The default values, and TLS with a cert-manager certificate, which renders the
+      # chart's optional templates.
+      - name: helm template
+        run: |
+          helm template thefarm deploy/helm/thefarm > /dev/null
+          helm template thefarm deploy/helm/thefarm \
+            --set tls.enabled=true --set tls.certManager.enabled=true > /dev/null
