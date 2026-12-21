@@ -2,18 +2,13 @@ BIN      := thefarm
 EMU_PORT ?= 9297
 ARCH     := $(shell uname -m | sed -e 's/arm64/aarch64/' -e 's/amd64/x86_64/')
 
-.PHONY: build test integration run clean emulator emulator-env floci docker
+.PHONY: build test run clean emulator emulator-env floci docker
 
 build:
 	go build -o bin/$(BIN) ./cmd/thefarm
 
 test:
 	go test ./...
-
-# Integration tests exercise real clients against the proxy; they need an S3
-# endpoint (make emulator / make floci) and network access.
-integration:
-	go test -tags integration ./test/integration/...
 
 run: build
 	./bin/$(BIN) serve --config thefarm.yaml
