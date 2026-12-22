@@ -238,6 +238,10 @@ func run(log *slog.Logger, configPath, listenOverride, policyOverride string) er
 	engine.SetVulnLookup(db) // lets vulns: policy rules consult findings
 
 	resolver := upstream.NewResolver(cfg.Upstreams, log)
+	if cfg.Production {
+		resolver.BlockPrivate()
+		log.Info("production mode: token required on every endpoint but /healthz; upstream dials limited to public addresses")
+	}
 	if cfg.Offline {
 		resolver.SetOffline()
 		log.Info("offline mode: serving from cache only; upstreams will not be dialed")

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/ambientself/thefarm/internal/config"
@@ -54,5 +55,38 @@ func TestHTTPUpstreamBasicAuth(t *testing.T) {
 	res.Body.Close()
 	if res.Status != http.StatusUnauthorized {
 		t.Fatalf("anonymous fetch: %d, want 401", res.Status)
+	}
+}
+
+func TestBlockPrivate(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "internal")
+	}))
+	defer srv.Close()
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	r := NewResolver(map[string]config.UpstreamConfig{"mirror.internal": {URL: srv.URL}}, log)
+	r.BlockPrivate()
+
+	// A client-chosen host key naming a loopback (or metadata) address is
+	// refused at dial time, for every artifact type.
+	hostKey := srv.Listener.Addr().String()
+	for _, typ := range []string{"generic", "oci"} {
+		up, err := r.Resolve(typ, hostKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := up.Fetch(context.Background(), "/v2/", core.FetchOptions{}); err == nil || !strings.Contains(err.Error(), "non-public") {
+			t.Errorf("%s fetch from %s: err %v, want a non-public refusal", typ, hostKey, err)
+		}
+	}
+	// A configured private mirror still works.
+	up, _ := r.Resolve("generic", "mirror.internal")
+	res, err := up.Fetch(context.Background(), "/x", core.FetchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.Status != http.StatusOK {
+		t.Fatalf("configured mirror: %d", res.Status)
 	}
 }

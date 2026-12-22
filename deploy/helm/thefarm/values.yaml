@@ -40,6 +40,37 @@ policy: |
       reason: "Pin image tags; ':latest' is not reproducible"
       match: { type: oci, version: latest }
 
+# Production mode: every endpoint except /healthz requires auth.existingSecret's
+# token (proxies too: docker/helm/pip/go log in with it as the password, npm
+# and cargo send it as their registry token), and upstream fetches may not
+# reach private or link-local addresses unless the host is configured.
+production: false
+
+auth:
+  # Name of an existing Secret with a THEFARM_TOKEN key. Required when
+  # production is true; otherwise it guards only /api/v1 and /mcp.
+  existingSecret: ""
+  # Client CIDRs that may reach /metrics and the UI. Empty keeps the
+  # built-in default: loopback and private ranges only.
+  adminNetworks: []
+
+# Optional NetworkPolicy for the farm's pod.
+networkPolicy:
+  enabled: false
+  # Peers allowed to reach the farm's port. The default admits every pod in
+  # the cluster. Node-level containerd pulls arrive from node IPs: add an
+  # ipBlock for the node CIDR, e.g. [{ipBlock: {cidr: 10.0.0.0/16}}].
+  ingressFrom:
+    - namespaceSelector: {}
+  # Restricting egress is opt-in: the farm needs DNS, S3, the Kubernetes API
+  # (pod identity), and every upstream registry.
+  egress:
+    enabled: false
+    # Upstream traffic: HTTPS to public addresses only.
+    publicHttps: true
+    # Extra egress rules in NetworkPolicy form (S3/MinIO, the kube API).
+    extra: []
+
 tls:
   # Serve HTTPS. Requires a kubernetes.io/tls Secret: either point secretName
   # at one you manage, or enable certManager to issue a self-signed one.

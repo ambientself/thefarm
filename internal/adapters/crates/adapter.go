@@ -107,6 +107,10 @@ func (a *Adapter) configJSON(w http.ResponseWriter, r *http.Request, hostkey str
 		// "api" endpoint stays direct: it serves publish/search/yank, which a
 		// read-only cache does not mediate.
 		doc["dl"] = a.s.BaseURL(r) + "/crates/dl/" + hostkey + "/{crate}/{version}"
+		if a.s.Config.Production {
+			// Cargo sends its registry token only to registries that ask.
+			doc["auth-required"] = true
+		}
 		if b, err := json.Marshal(doc); err == nil {
 			rewritten = b
 		}

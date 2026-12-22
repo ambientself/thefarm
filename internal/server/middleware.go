@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -41,21 +42,55 @@ func clientIdentity(resolver kubeid.Resolver) func(http.Handler) http.Handler {
 	}
 }
 
-// requireBearer guards the management surface (/api/v1, /mcp) with a static
-// bearer token. The proxy endpoints stay open: package clients authenticate
-// to upstreams, not to the farm, and network policy fences who can reach it.
-func requireBearer(token string) func(http.Handler) http.Handler {
+// requireToken checks the farm's static token in whichever form the
+// caller's client sends credentials: "Bearer <token>" (the API, npm),
+// Basic with the token as the password and any username (docker, pip, helm,
+// go via .netrc), or the bare token (cargo). challenge is the
+// WWW-Authenticate value that makes the client retry with credentials.
+func requireToken(token, challenge string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-			if !ok || subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
-				w.Header().Set("WWW-Authenticate", `Bearer realm="thefarm"`)
+			if !tokenMatches(r, token) {
+				w.Header().Set("WWW-Authenticate", challenge)
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusUnauthorized)
-				w.Write([]byte(`{"error":"missing or invalid bearer token"}`))
+				w.Write([]byte(`{"error":"missing or invalid farm token"}`))
 				return
 			}
 			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func tokenMatches(r *http.Request, token string) bool {
+	h := r.Header.Get("Authorization")
+	got := h
+	if b, ok := strings.CutPrefix(h, "Bearer "); ok {
+		got = b
+	} else if _, pass, ok := r.BasicAuth(); ok {
+		got = pass
+	}
+	return h != "" && subtle.ConstantTimeCompare([]byte(got), []byte(token)) == 1
+}
+
+// adminNetworks serves only clients whose connecting address falls in nets.
+// X-Forwarded-For is deliberately ignored: any client can set it.
+func adminNetworks(nets []netip.Prefix) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			host, _, err := net.SplitHostPort(r.RemoteAddr)
+			if err != nil {
+				host = r.RemoteAddr
+			}
+			if ip, err := netip.ParseAddr(host); err == nil {
+				for _, n := range nets {
+					if n.Contains(ip.Unmap()) {
+						next.ServeHTTP(w, r)
+						return
+					}
+				}
+			}
+			http.Error(w, "not available from this network (auth.admin_networks)", http.StatusForbidden)
 		})
 	}
 }

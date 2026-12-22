@@ -140,3 +140,10 @@ jobs:
           helm template thefarm deploy/helm/thefarm > /dev/null
           helm template thefarm deploy/helm/thefarm \
             --set tls.enabled=true --set tls.certManager.enabled=true > /dev/null
+          helm template thefarm deploy/helm/thefarm \
+            --set production=true --set auth.existingSecret=farm-token \
+            --set networkPolicy.enabled=true --set networkPolicy.egress.enabled=true > /dev/null
+          # Production without a token Secret must refuse to render.
+          if helm template thefarm deploy/helm/thefarm --set production=true > /dev/null 2>&1; then
+            echo "production without auth.existingSecret rendered"; exit 1
+          fi

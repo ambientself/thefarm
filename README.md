@@ -251,9 +251,16 @@ layers included) before exporting.
 agents as well as humans, and `/mcp` serves the same data (plus a policy
 dry-run) over the Model Context Protocol — see [docs/api.md](docs/api.md).
 Set `auth.token` (environment-expanded: `token: ${THEFARM_TOKEN}`) to put
-both behind bearer-token auth; the proxy endpoints, `/metrics`, and
-`/healthz` always stay open, since package clients authenticate to
-upstreams, not to the farm.
+both behind bearer-token auth. `/metrics` and the UI answer only clients in
+`auth.admin_networks` (default: loopback and private ranges).
+
+For production, set `production: true`. The token is then required on every
+endpoint except `/healthz`, proxies included: docker, helm, pip, and go log in
+with any username and the token as password, npm uses it as `_authToken`, and
+cargo as its registry token. Upstream fetches also refuse non-public
+addresses (link-local metadata services, private ranges) unless the host has
+an `upstreams:` entry. The Helm chart exposes this as `production`,
+`auth.existingSecret`, and an optional `networkPolicy`.
 
 ## Architecture (short version)
 

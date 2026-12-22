@@ -34,6 +34,7 @@ type Resolver struct {
 
 	mu      sync.Mutex
 	offline bool
+	guard   http.RoundTripper // non-nil: dials for unconfigured hosts must be public
 	oci     map[string]*ociUpstream
 	http    map[string]*httpUpstream
 }
@@ -55,6 +56,22 @@ func (r *Resolver) SetOffline() {
 	r.mu.Lock()
 	r.offline = true
 	r.mu.Unlock()
+}
+
+// BlockPrivate makes upstreams without an upstreams: entry refuse to dial
+// non-public addresses (production mode). Call it before serving.
+func (r *Resolver) BlockPrivate() {
+	r.mu.Lock()
+	r.guard = guardedTransport()
+	r.mu.Unlock()
+}
+
+// transport picks the base round-tripper for a host key. Call with r.mu held.
+func (r *Resolver) transport(hostKey string) http.RoundTripper {
+	if _, configured := r.hosts[hostKey]; configured || r.guard == nil {
+		return http.DefaultTransport
+	}
+	return r.guard
 }
 
 // ErrOffline is returned by Resolve on an offline farm.
@@ -102,7 +119,7 @@ func (r *Resolver) resolveHTTP(hostKey string) (*httpUpstream, error) {
 	if cfg.URL != "" {
 		base = strings.TrimSuffix(cfg.URL, "/")
 	}
-	u := &httpUpstream{hostKey: hostKey, baseURL: base, user: cfg.Username, pass: cfg.Password, log: r.log}
+	u := &httpUpstream{hostKey: hostKey, baseURL: base, user: cfg.Username, pass: cfg.Password, rt: r.transport(hostKey), log: r.log}
 	r.http[hostKey] = u
 	return u, nil
 }
@@ -113,6 +130,7 @@ type httpUpstream struct {
 	hostKey    string
 	baseURL    string
 	user, pass string
+	rt         http.RoundTripper
 	log        *slog.Logger
 }
 
@@ -122,7 +140,7 @@ func (u *httpUpstream) Host() string { return u.hostKey }
 // Fetch implements core.Upstream. Credentials are attached per request; Go's
 // http.Client drops Authorization on cross-host redirects (CDN handoffs).
 func (u *httpUpstream) Fetch(ctx context.Context, path string, opts core.FetchOptions) (*core.FetchResult, error) {
-	client := &http.Client{Transport: http.DefaultTransport}
+	client := &http.Client{Transport: u.rt}
 	return fetchWithRetry(ctx, client, u.baseURL, u.hostKey, path, opts, u.user, u.pass, u.log)
 }
 
@@ -158,7 +176,7 @@ func (r *Resolver) resolveOCI(hostKey string) (*ociUpstream, error) {
 		hostKey: hostKey,
 		reg:     reg,
 		auth:    auth,
-		base:    http.DefaultTransport,
+		base:    r.transport(hostKey),
 		log:     r.log,
 		rts:     map[string]http.RoundTripper{},
 	}
