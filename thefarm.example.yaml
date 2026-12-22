@@ -1,9 +1,9 @@
 # thefarm configuration. Copy to thefarm.yaml and adjust.
-listen: ":5000"
+listen: ":5050"
 
 # Base URL clients reach the farm at; used when rewriting index documents
 # (npm packuments, helm index.yaml) in later milestones.
-external_url: "http://localhost:5000"
+external_url: "http://localhost:5050"
 
 db_path: "data/thefarm.db"
 policy_path: "policy.yaml"
