@@ -21,7 +21,7 @@ type entry struct {
 	data string
 }
 
-func tarBytes(t *testing.T, entries []entry) []byte {
+func tarBytes(t testing.TB, entries []entry) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
@@ -39,7 +39,7 @@ func tarBytes(t *testing.T, entries []entry) []byte {
 	return buf.Bytes()
 }
 
-func gzLayer(t *testing.T, entries []entry) []byte {
+func gzLayer(t testing.TB, entries []entry) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	zw := gzip.NewWriter(&buf)
@@ -52,7 +52,7 @@ func gzLayer(t *testing.T, entries []entry) []byte {
 	return buf.Bytes()
 }
 
-func zstdLayer(t *testing.T, entries []entry) []byte {
+func zstdLayer(t testing.TB, entries []entry) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	zw, err := zstd.NewWriter(&buf)
@@ -68,7 +68,7 @@ func zstdLayer(t *testing.T, entries []entry) []byte {
 	return buf.Bytes()
 }
 
-func put(t *testing.T, store core.Store, b []byte) digest.Digest {
+func put(t testing.TB, store core.Store, b []byte) digest.Digest {
 	t.Helper()
 	d, _, err := store.Put(context.Background(), bytes.NewReader(b), "")
 	if err != nil {
@@ -77,7 +77,7 @@ func put(t *testing.T, store core.Store, b []byte) digest.Digest {
 	return d
 }
 
-func manifestFor(t *testing.T, store core.Store, layers ...digest.Digest) digest.Digest {
+func manifestFor(t testing.TB, store core.Store, layers ...digest.Digest) digest.Digest {
 	t.Helper()
 	type ref struct {
 		Digest    string `json:"digest"`
@@ -287,5 +287,22 @@ func TestNonTarLayerSkipsPlatform(t *testing.T) {
 	res := Extract(ctx, store, platforms, Limits{})
 	if res.Extracted != 0 || res.Skipped != 1 {
 		t.Fatalf("extracted=%d skipped=%d notes=%v", res.Extracted, res.Skipped, res.Notes)
+	}
+}
+
+func TestResolveRepeatedChild(t *testing.T) {
+	// A crafted index naming one child thousands of times must resolve it
+	// once, not once per entry (per nesting level, multiplied).
+	ctx := context.Background()
+	store := cas.NewMem()
+	child := manifestFor(t, store, put(t, store, gzLayer(t, []entry{{"etc/os-release", osReleaseAlpine}})))
+	refs := make([]map[string]string, 5000)
+	for i := range refs {
+		refs[i] = map[string]string{"digest": child.String()}
+	}
+	b, _ := json.Marshal(map[string]any{"manifests": refs})
+	platforms, _, err := Resolve(ctx, store, put(t, store, b))
+	if err != nil || len(platforms) != 1 {
+		t.Fatalf("got %d platforms, err %v; want 1", len(platforms), err)
 	}
 }

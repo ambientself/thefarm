@@ -71,6 +71,10 @@ func (a *Adapter) dispatch(w http.ResponseWriter, r *http.Request) {
 			a.writeError(w, http.StatusNotFound, "expected /pypi/f/<sha256>/<host>/<path>")
 			return
 		}
+		if parts[0] != "-" && digest.NewDigestFromEncoded(digest.SHA256, parts[0]).Validate() != nil {
+			a.writeError(w, http.StatusBadRequest, "file hash must be 64 hex digits of sha256, or -")
+			return
+		}
 		a.file(w, r, parts[0], parts[1], parts[2])
 		return
 	}
@@ -315,7 +319,10 @@ func (a *Adapter) file(w http.ResponseWriter, r *http.Request, shaHex, hostkey, 
 	}
 
 	key := fmt.Sprintf("pypi:file:%s:%s", hostkey, fpath)
-	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
+	// The key carries no hash, so a copy cached by a hashless request ("-")
+	// must not answer a request that names a sha256 it does not match: that
+	// request refetches with verification instead.
+	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil && (shaHex == "-" || ptr.BlobDigest == "sha256:"+shaHex) {
 		a.serveFile(w, r, ptr, true)
 		return
 	}
@@ -389,9 +396,6 @@ func (a *Adapter) streamFileCold(w http.ResponseWriter, r *http.Request, shaHex,
 	var expected digest.Digest
 	if shaHex != "-" {
 		expected = digest.NewDigestFromEncoded(digest.SHA256, shaHex)
-		if err := expected.Validate(); err != nil {
-			expected = "" // malformed hash in URL: fall back to computed digest
-		}
 	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	if cl := res.Header.Get("Content-Length"); cl != "" {

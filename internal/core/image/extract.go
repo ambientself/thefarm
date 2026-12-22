@@ -11,6 +11,7 @@ import (
 	"path"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 
@@ -26,9 +27,25 @@ type Package struct {
 
 // Limits bounds what Extract is willing to read. Zero values take defaults.
 type Limits struct {
-	MaxFileBytes     int64 // per tracked file (default 16 MiB; rpm databases get at least rpmDBMaxBytes)
-	MaxLayerBytes    int64 // decompressed bytes per layer (default 2 GiB)
-	MaxGoBinaryBytes int64 // per Go-binary candidate (default 128 MiB)
+	MaxFileBytes     int64         // per tracked file (default 16 MiB; rpm databases get at least rpmDBMaxBytes)
+	MaxLayerBytes    int64         // decompressed bytes per layer (default 2 GiB)
+	MaxGoBinaryBytes int64         // per Go-binary candidate (default 128 MiB)
+	MaxTotalBytes    int64         // tracked-file bytes held at once per platform (default 512 MiB)
+	Timeout          time.Duration // wall clock per platform, walk and parse (default 5m)
+}
+
+func (l Limits) totalCap() int64 {
+	if l.MaxTotalBytes > 0 {
+		return l.MaxTotalBytes
+	}
+	return 512 << 20
+}
+
+func (l Limits) timeout() time.Duration {
+	if l.Timeout > 0 {
+		return l.Timeout
+	}
+	return 5 * time.Minute
 }
 
 func (l Limits) fileCap() int64 {
@@ -102,7 +119,17 @@ func Extract(ctx context.Context, store core.Store, platforms []Platform, lim Li
 	return res
 }
 
-func extractPlatform(ctx context.Context, store core.Store, p Platform, lim Limits) ([]Package, error) {
+func extractPlatform(ctx context.Context, store core.Store, p Platform, lim Limits) (pkgs []Package, err error) {
+	// The layers are attacker-chosen bytes parsed in the background scanner,
+	// where a panic would take down the whole farm: a parser bug must cost
+	// one platform's scan, never the process.
+	defer func() {
+		if r := recover(); r != nil {
+			pkgs, err = nil, fmt.Errorf("parser panic: %v", r)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, lim.timeout())
+	defer cancel()
 	// Every layer must be cached: a partial overlay would misreport what is
 	// installed (e.g. miss the upgrade that fixed a package).
 	for _, l := range p.Layers {
@@ -121,7 +148,19 @@ func extractPlatform(ctx context.Context, store core.Store, p Platform, lim Limi
 			return nil, fmt.Errorf("layer %s: %w", shortDigest(l.Digest.String()), err)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("extraction exceeded %s: %w", lim.timeout(), err)
+	}
 	return parseFiles(files, gobins), nil
+}
+
+// trackedBytes is what the overlay currently holds across tracked files.
+func trackedBytes(files map[string][]byte) int64 {
+	var n int64
+	for _, b := range files {
+		n += int64(len(b))
+	}
+	return n
 }
 
 // walkLayer streams one layer tar, updating files (tracked package databases)
@@ -141,6 +180,11 @@ func walkLayer(ctx context.Context, store core.Store, l Layer, lim Limits, files
 	cr := &cappedReader{r: dec, left: lim.layerCap()}
 	tr := tar.NewReader(cr)
 	layerBins := 0
+	held := trackedBytes(files) // kept current below, so the total-cap check stays O(1) per entry
+	drop := func(k string) {
+		held -= int64(len(files[k]))
+		delete(files, k)
+	}
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -165,7 +209,7 @@ func walkLayer(ctx context.Context, store core.Store, l Layer, lim Limits, files
 			// Opaque dir: everything under dir from lower layers is hidden.
 			for k := range files {
 				if strings.HasPrefix(k, dir) {
-					delete(files, k)
+					drop(k)
 				}
 			}
 			for k := range gobins {
@@ -175,11 +219,11 @@ func walkLayer(ctx context.Context, store core.Store, l Layer, lim Limits, files
 			}
 		case strings.HasPrefix(base, ".wh."):
 			target := dir + strings.TrimPrefix(base, ".wh.")
-			delete(files, target)
+			drop(target)
 			delete(gobins, target)
 			for k := range files {
 				if strings.HasPrefix(k, target+"/") {
-					delete(files, k)
+					drop(k)
 				}
 			}
 			for k := range gobins {
@@ -200,10 +244,17 @@ func walkLayer(ctx context.Context, store core.Store, l Layer, lim Limits, files
 				if hdr.Size > fc {
 					continue // a tracked file this large is not a package DB
 				}
+				// Thousands of small tracked files (node_modules package.json,
+				// status.d entries) each pass the per-file cap; the total
+				// cap stops a layer from holding gigabytes of them at once.
+				if held-int64(len(files[name]))+hdr.Size > lim.totalCap() {
+					return fmt.Errorf("tracked files exceed %d bytes", lim.totalCap())
+				}
 				b, err := io.ReadAll(io.LimitReader(tr, fc))
 				if err != nil {
 					return err
 				}
+				held += int64(len(b)) - int64(len(files[name]))
 				files[name] = b
 			case goBinaryCandidate(hdr.Mode, hdr.Size, lim) && layerBins < maxGoBinariesPerLayer:
 				var magic [4]byte
@@ -291,7 +342,9 @@ func decompress(r io.Reader) (io.ReadCloser, error) {
 		}
 		return zr, nil
 	case len(magic) >= 4 && bytes.Equal(magic, []byte{0x28, 0xb5, 0x2f, 0xfd}):
-		zr, err := zstd.NewReader(br)
+		// A frame header can ask for a window of up to 2 GiB, allocated up
+		// front; real layers use 8 MiB (128 MiB in long mode).
+		zr, err := zstd.NewReader(br, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(128<<20))
 		if err != nil {
 			return nil, err
 		}

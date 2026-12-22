@@ -271,3 +271,26 @@ func TestProjectFromFilename(t *testing.T) {
 		}
 	}
 }
+
+func TestHashlessCopyDoesNotAnswerHashedRequest(t *testing.T) {
+	f := newFarm(t)
+	host := f.fake.srv.Listener.Addr().String()
+	path := "/" + host + "/packages/left_pad-1.3.0-py3-none-any.whl"
+	good := f.fake.wheel
+
+	// A hashless request caches whatever the upstream sent at that moment.
+	f.fake.wheel = []byte("tampered wheel")
+	if res, body := get(t, f.srv.URL+"/pypi/f/-"+path, nil); res.StatusCode != 200 || string(body) != "tampered wheel" {
+		t.Fatalf("hashless fetch: %d %q", res.StatusCode, body)
+	}
+	// A request naming the index's sha256 must not be served that copy.
+	f.fake.wheel = good
+	res, body := get(t, f.srv.URL+"/pypi/f/"+f.fake.wheelSha+path, nil)
+	if res.StatusCode != 200 || string(body) != string(good) {
+		t.Fatalf("hashed fetch served %d %q, want the verified wheel", res.StatusCode, body)
+	}
+	// A malformed hash is refused rather than cached unverified.
+	if res, _ := get(t, f.srv.URL+"/pypi/f/not-a-sha"+path, nil); res.StatusCode != http.StatusBadRequest {
+		t.Fatalf("malformed hash: got %d, want 400", res.StatusCode)
+	}
+}

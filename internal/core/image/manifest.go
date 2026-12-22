@@ -61,10 +61,23 @@ type childRef struct {
 // layer list. missing counts referenced platform manifests that are not
 // cached (platforms no client has pulled through the farm).
 func Resolve(ctx context.Context, store core.Store, d digest.Digest) (platforms []Platform, missing int, err error) {
-	return resolve(ctx, store, d, 0)
+	return resolve(ctx, store, d, 0, map[digest.Digest]bool{})
 }
 
-func resolve(ctx context.Context, store core.Store, d digest.Digest, depth int) ([]Platform, int, error) {
+// maxPlatforms caps the platform manifests one image resolves to; real
+// multi-arch indexes list a handful.
+const maxPlatforms = 64
+
+func resolve(ctx context.Context, store core.Store, d digest.Digest, depth int, seen map[digest.Digest]bool) ([]Platform, int, error) {
+	// An index may name the same child any number of times, at every level;
+	// without this, a crafted index costs (entries)^depth manifest reads.
+	if seen[d] {
+		return nil, 0, nil
+	}
+	seen[d] = true
+	if len(seen) > maxPlatforms*2 {
+		return nil, 0, fmt.Errorf("image references more than %d manifests", maxPlatforms*2)
+	}
 	if depth > maxIndexDepth {
 		return nil, 0, fmt.Errorf("manifest index nesting exceeds %d", maxIndexDepth)
 	}
@@ -107,11 +120,14 @@ func resolve(ctx context.Context, store core.Store, d digest.Digest, depth int) 
 			missing++
 			continue
 		}
-		sub, subMissing, err := resolve(ctx, store, cd, depth+1)
+		sub, subMissing, err := resolve(ctx, store, cd, depth+1, seen)
 		if err != nil {
 			return nil, 0, err
 		}
 		out = append(out, sub...)
+		if len(out) > maxPlatforms {
+			return nil, 0, fmt.Errorf("image has more than %d platforms", maxPlatforms)
+		}
 		missing += subMissing
 	}
 	return out, missing, nil

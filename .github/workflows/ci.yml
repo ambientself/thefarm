@@ -76,6 +76,36 @@ jobs:
             exit 1
           fi
 
+  # Every Fuzz target runs briefly on each push. go test runs their seed
+  # corpora in the test job already; this explores past them. A failure
+  # prints the crashing input, which go saved under testdata/fuzz: commit it
+  # there and it becomes a regression seed.
+  fuzz:
+    name: Fuzz parsers
+    runs-on: ubicloud-standard-2
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: go.mod
+      - name: fuzz
+        run: |
+          status=0
+          for pkg in $(go list ./...); do
+            for target in $(go test -list '^Fuzz' "$pkg" | grep '^Fuzz' || true); do
+              echo "::group::$pkg $target"
+              if ! go test -run '^$' -fuzz "^${target}\$" -fuzztime 15s "$pkg"; then
+                status=1
+                find . -path '*/testdata/fuzz/*' -type f -newer go.mod -exec sh -c 'echo "== $1"; cat "$1"' _ {} \;
+              fi
+              echo "::endgroup::"
+            done
+          done
+          exit $status
+
   image:
     name: Docker image and Helm chart
     runs-on: ubicloud-standard-2

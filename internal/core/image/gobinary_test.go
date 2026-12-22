@@ -16,7 +16,7 @@ import (
 
 // testGoBinary returns a real Go binary with embedded build info: the test
 // executable itself.
-func testGoBinary(t *testing.T) []byte {
+func testGoBinary(t testing.TB) []byte {
 	t.Helper()
 	exe, err := os.Executable()
 	if err != nil {
@@ -38,7 +38,7 @@ type modeEntry struct {
 	mode int64
 }
 
-func tarBytesModes(t *testing.T, entries []modeEntry) []byte {
+func tarBytesModes(t testing.TB, entries []modeEntry) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)

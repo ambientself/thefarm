@@ -18,7 +18,7 @@ import (
 // all big-endian). epoch < 0 omits the epoch tag; pad appends a dummy BIN
 // entry of that many bytes to inflate the blob past container-format
 // overflow thresholds.
-func rpmHeader(t *testing.T, name, version, release, sourcerpm string, epoch, pad int) []byte {
+func rpmHeader(t testing.TB, name, version, release, sourcerpm string, epoch, pad int) []byte {
 	t.Helper()
 	type ent struct{ Tag, Typ, Off, Cnt uint32 }
 	var ents []ent
@@ -55,7 +55,7 @@ func rpmHeader(t *testing.T, name, version, release, sourcerpm string, epoch, pa
 
 // sqliteRpmDB builds a real rpmdb.sqlite with the given header blobs, via
 // the sqlite driver the module already carries.
-func sqliteRpmDB(t *testing.T, blobs [][]byte) []byte {
+func sqliteRpmDB(t testing.TB, blobs [][]byte) []byte {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "rpmdb.sqlite")
 	db, err := sql.Open("sqlite", path)
@@ -83,7 +83,7 @@ func sqliteRpmDB(t *testing.T, blobs [][]byte) []byte {
 // bdbRpmDB builds a little-endian BerkeleyDB hash file (512-byte pages) with
 // one hash page whose values reference overflow-page chains, the way rpm
 // stores header blobs.
-func bdbRpmDB(t *testing.T, blobs [][]byte) []byte {
+func bdbRpmDB(t testing.TB, blobs [][]byte) []byte {
 	t.Helper()
 	const ps = 512
 	le := binary.LittleEndian
@@ -132,7 +132,7 @@ func bdbRpmDB(t *testing.T, blobs [][]byte) []byte {
 }
 
 // ndbRpmDB builds an rpm ndb (Packages.db) with one slot page.
-func ndbRpmDB(t *testing.T, blobs [][]byte) []byte {
+func ndbRpmDB(t testing.TB, blobs [][]byte) []byte {
 	t.Helper()
 	le := binary.LittleEndian
 	buf := make([]byte, 4096) // header + 254 slots fill one slot page exactly
