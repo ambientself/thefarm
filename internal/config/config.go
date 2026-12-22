@@ -162,7 +162,7 @@ type Config struct {
 // Default returns the built-in defaults.
 func Default() *Config {
 	return &Config{
-		Listen: ":5000",
+		Listen: ":5050",
 		DBPath: "data/thefarm.db",
 		TagTTL: 5 * time.Minute,
 		S3:     S3Config{Bucket: "thefarm", Prefix: "cas/"},
