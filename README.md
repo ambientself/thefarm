@@ -271,8 +271,12 @@ tag) to content digests with TTL + ETag revalidation, so every protocol adapter
 gets identical caching mechanics. Cold pulls stream upstream→client while
 hashing and multipart-uploading to S3 concurrently; a digest mismatch aborts
 the upload uncommitted. Policy is evaluated where names and versions are known
-(manifest-by-tag); blob-by-digest requests are gated by "referenced by a
-previously allowed version". Inventory is recorded asynchronously off the
+(manifest-by-tag). Content served by digest or hash (blobs, by-digest
+manifests, npm tarballs, PyPI files, crates, charts, module files) must be
+referenced by a version of the very repository or package the request names,
+and policy must allow that version for the client now: the CAS is shared, so
+holding a digest proves nothing about who may read it. Allowed answers are
+cached per client for 30 s and dropped on policy reload. Inventory is recorded asynchronously off the
 serve path.
 
 ## Roadmap

@@ -10,6 +10,9 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+
+	"github.com/ambientself/thefarm/internal/core"
+	"github.com/ambientself/thefarm/internal/core/meta"
 )
 
 // ErrNotFound marks an upstream 404: the artifact does not exist there, as
@@ -38,4 +41,25 @@ func UpstreamError(log *slog.Logger, w http.ResponseWriter, adapter, hostkey, wh
 func InternalError(log *slog.Logger, w http.ResponseWriter, adapter, what string, err error) {
 	log.Error(adapter+" internal error", "what", what, "err", err)
 	WriteError(w, http.StatusInternalServerError, "internal error")
+}
+
+// CachedAllowed applies core's content gate to a warm cache hit: the cached
+// bytes must be referenced by a version of the (typ, hostkey, name) artifact
+// that policy allows for this client. serve reports that ptr may be served.
+// When policy denies, or the check fails, the response is written and done
+// is true. When no version references the bytes (they were cached before
+// links existed), both are false and the caller refetches, which links them.
+func CachedAllowed(s *core.Services, w http.ResponseWriter, r *http.Request, typ, hostkey, name string, ptr *meta.Pointer) (serve, done bool) {
+	_, dec, found, err := s.AllowContent(r.Context(), typ, hostkey, name, ptr.BlobDigest)
+	switch {
+	case err != nil:
+		InternalError(s.Log, w, typ, "content gate", err)
+		return false, true
+	case !found:
+		return false, false
+	case !dec.Allow:
+		WriteError(w, http.StatusForbidden, fmt.Sprintf("denied by policy rule %q: %s", dec.RuleID, dec.Reason))
+		return false, true
+	}
+	return true, false
 }

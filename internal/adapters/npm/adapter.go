@@ -299,8 +299,12 @@ func (a *Adapter) tarball(w http.ResponseWriter, r *http.Request, hostkey, name,
 
 	key := fmt.Sprintf("npm:%s:tarball:%s:%s", hostkey, name, file)
 	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
-		a.serveTarball(w, r, ptr, true)
-		return
+		if serve, done := adapterutil.CachedAllowed(a.s, w, r, "npm", hostkey, name, ptr); serve || done {
+			if serve {
+				a.serveTarball(w, r, ptr, true)
+			}
+			return
+		}
 	}
 
 	streamed := false

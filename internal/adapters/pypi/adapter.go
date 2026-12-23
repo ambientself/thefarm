@@ -323,8 +323,12 @@ func (a *Adapter) file(w http.ResponseWriter, r *http.Request, shaHex, hostkey, 
 	// must not answer a request that names a sha256 it does not match: that
 	// request refetches with verification instead.
 	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil && (shaHex == "-" || ptr.BlobDigest == "sha256:"+shaHex) {
-		a.serveFile(w, r, ptr, true)
-		return
+		if serve, done := adapterutil.CachedAllowed(a.s, w, r, "pypi", hostkey, project, ptr); serve || done {
+			if serve {
+				a.serveFile(w, r, ptr, true)
+			}
+			return
+		}
 	}
 
 	streamed := false

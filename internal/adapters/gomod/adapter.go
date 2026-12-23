@@ -154,8 +154,20 @@ func (a *Adapter) versionFile(w http.ResponseWriter, r *http.Request, hostkey, m
 	ctx := r.Context()
 	key := fmt.Sprintf("gomod:%s:file:%s/@v/%s", hostkey, mod, file)
 	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
-		a.serveSmall(w, r, ptr, true)
-		return
+		// Served only when linked to an allowed version of this module;
+		// files cached before .info/.mod were linked refetch once.
+		_, dec, found, err := a.s.AllowContent(ctx, "gomod", hostkey, unescape(mod), ptr.BlobDigest)
+		switch {
+		case err != nil:
+			a.internalError(w, "content gate", err)
+			return
+		case found && !dec.Allow:
+			http.Error(w, fmt.Sprintf("denied by policy rule %q: %s", dec.RuleID, dec.Reason), http.StatusForbidden)
+			return
+		case found:
+			a.serveSmall(w, r, ptr, true)
+			return
+		}
 	}
 
 	upPath := "/" + mod + "/@v/" + file
@@ -358,6 +370,10 @@ func (a *Adapter) fetchSmallFrom(ctx context.Context, kind, hostkey, path, key s
 		ct = "text/plain; charset=utf-8"
 	}
 	a.s.Meta.RecordBlob(ctx, dgst.String(), int64(len(body)), ct)
+	if versionID != 0 {
+		// .info and .mod: the link is what lets the content gate serve them.
+		a.s.Meta.LinkVersionBlob(ctx, versionID, dgst.String())
+	}
 	return a.s.Meta.PutPointer(ctx, meta.Pointer{
 		CacheKey: key, BlobDigest: dgst.String(), ETag: res.Header.Get("ETag"),
 		ContentType: ct, VersionID: versionID,

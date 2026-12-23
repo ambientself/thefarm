@@ -271,7 +271,9 @@ func run(log *slog.Logger, configPath, listenOverride, policyOverride string) er
 		for range hup {
 			if err := engine.Reload(); err != nil {
 				log.Error("policy reload failed; keeping previous policy", "err", err)
+				continue
 			}
+			services.Gate.Forget() // cached content allows answer to the old rules
 		}
 	}()
 

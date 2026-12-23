@@ -109,8 +109,34 @@ func (d *DB) VersionForBlob(ctx context.Context, dgst string) (int64, bool, erro
 	return id, true, nil
 }
 
-// BlobAllowed reports whether the digest is referenced by any known version —
-// the gate for by-digest requests.
+// ReferencingVersions returns up to limit versions of the (typ, upstream,
+// name) artifact that reference dgst, either via version_blobs or as their
+// own digest, newest first. It walks only that artifact's versions, probing
+// the version_blobs primary key for each, so a base layer shared by
+// thousands of tags elsewhere costs nothing extra here.
+func (d *DB) ReferencingVersions(ctx context.Context, typ, upstream, name, dgst string, limit int) ([]VersionRef, error) {
+	rows, err := d.sql.QueryContext(ctx, `
+		SELECT v.id, v.version, v.digest FROM versions v
+		WHERE v.artifact_id = (SELECT id FROM artifacts WHERE type=?1 AND upstream=?2 AND name=?3)
+		  AND (v.digest=?4 OR EXISTS (
+		    SELECT 1 FROM version_blobs vb WHERE vb.version_id=v.id AND vb.blob_digest=?4))
+		ORDER BY v.id DESC LIMIT ?5`, typ, upstream, name, dgst, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []VersionRef
+	for rows.Next() {
+		v := VersionRef{Type: typ, Upstream: upstream, Name: name}
+		if err := rows.Scan(&v.VersionID, &v.Version, &v.Digest); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// BlobAllowed reports whether the digest is referenced by any known version.
 func (d *DB) BlobAllowed(ctx context.Context, dgst string) (bool, error) {
 	_, ok, err := d.VersionForBlob(ctx, dgst)
 	return ok, err

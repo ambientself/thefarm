@@ -225,8 +225,12 @@ func (a *Adapter) download(w http.ResponseWriter, r *http.Request, hostkey, crat
 
 	key := fmt.Sprintf("crates:%s:crate:%s/%s", hostkey, crate, version)
 	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
-		a.serveCrate(w, r, ptr, true)
-		return
+		if serve, done := adapterutil.CachedAllowed(a.s, w, r, "crates", hostkey, crate, ptr); serve || done {
+			if serve {
+				a.serveCrate(w, r, ptr, true)
+			}
+			return
+		}
 	}
 	streamed := false
 	_, err, _ := a.s.Flight.Do(key, func() (any, error) {
