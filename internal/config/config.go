@@ -4,6 +4,7 @@ package config
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -111,13 +112,21 @@ type VulnScanConfig struct {
 // On reports whether scanning is enabled.
 func (v VulnScanConfig) On() bool { return v.Enabled == nil || *v.Enabled }
 
-// AuthConfig guards the management surface. When Token is set, /api/v1 and
-// /mcp require "Authorization: Bearer <token>"; the proxy endpoints that
-// package clients hit, /metrics, and /healthz stay open. The value is
-// environment-expanded (${THEFARM_TOKEN}), so the secret stays out of the
-// file.
+// AuthConfig guards the farm. When Token is set, /api/v1 and /mcp require
+// it; with production: true, so do the proxy endpoints and /metrics. Only
+// /healthz is always open. The value is environment-expanded
+// (${THEFARM_TOKEN}), so the secret stays out of the file.
 type AuthConfig struct {
 	Token string `yaml:"token"`
+	// AdminNetworks lists the client CIDRs that may reach /metrics and the
+	// UI. Default: loopback and private ranges, so neither is served to a
+	// public address even when the farm itself is exposed.
+	AdminNetworks []string `yaml:"admin_networks"`
+}
+
+// DefaultAdminNetworks keeps /metrics and the UI off public networks.
+var DefaultAdminNetworks = []string{
+	"127.0.0.0/8", "::1/128", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7",
 }
 
 // UpstreamConfig configures one upstream host key. In YAML it is either a
@@ -153,6 +162,12 @@ type Config struct {
 	VulnScan    VulnScanConfig            `yaml:"vulnscan"`
 	TagTTL      time.Duration             `yaml:"tag_ttl"` // freshness window for mutable refs (tags)
 
+	// Production requires auth.token on every endpoint except /healthz,
+	// proxies included, and refuses upstream dials to non-public addresses
+	// (loopback, private, link-local: cloud metadata) unless the host has
+	// an upstreams: entry.
+	Production bool `yaml:"production"`
+
 	// Offline runs the farm air-gapped, typically over an imported bundle:
 	// cached pointers never expire, upstreams are never dialed (misses fail
 	// fast with a clear error), and the OSV scanner stays off.
@@ -166,6 +181,7 @@ func Default() *Config {
 		DBPath: "data/thefarm.db",
 		TagTTL: 5 * time.Minute,
 		S3:     S3Config{Bucket: "thefarm", Prefix: "cas/"},
+		Auth:   AuthConfig{AdminNetworks: DefaultAdminNetworks},
 	}
 }
 
@@ -209,6 +225,17 @@ func Load(path string) (*Config, error) {
 		cfg.VulnScan.OSVURL = "https://api.osv.dev"
 	}
 	cfg.Auth.Token = os.ExpandEnv(cfg.Auth.Token)
+	if cfg.Production && cfg.Auth.Token == "" {
+		return nil, fmt.Errorf("config: production: true requires auth.token")
+	}
+	if len(cfg.Auth.AdminNetworks) == 0 {
+		cfg.Auth.AdminNetworks = DefaultAdminNetworks
+	}
+	for _, n := range cfg.Auth.AdminNetworks {
+		if _, err := netip.ParsePrefix(n); err != nil {
+			return nil, fmt.Errorf("config: auth.admin_networks: %w", err)
+		}
+	}
 	for host, up := range cfg.Upstreams {
 		up.Username = os.ExpandEnv(up.Username)
 		up.Password = os.ExpandEnv(up.Password)

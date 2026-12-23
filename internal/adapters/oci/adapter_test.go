@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -33,6 +34,7 @@ type fakeRegistry struct {
 	srv           *httptest.Server
 	manifest      []byte
 	manifestDgst  digest.Digest
+	index         []byte // library/twin:multi, whose one platform is manifest
 	config        []byte
 	configDgst    digest.Digest
 	layer         []byte
@@ -70,6 +72,16 @@ func newFakeRegistry(t *testing.T) *fakeRegistry {
 		t.Fatal(err)
 	}
 	f.manifestDgst = digest.FromBytes(f.manifest)
+	f.index, _ = json.Marshal(map[string]any{
+		"schemaVersion": 2,
+		"mediaType":     "application/vnd.oci.image.index.v1+json",
+		"manifests": []map[string]any{{
+			"mediaType": "application/vnd.oci.image.manifest.v1+json",
+			"digest":    f.manifestDgst.String(),
+			"size":      len(f.manifest),
+			"platform":  map[string]string{"os": "linux", "architecture": "amd64"},
+		}},
+	})
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/token", func(w http.ResponseWriter, r *http.Request) {
@@ -97,6 +109,10 @@ func newFakeRegistry(t *testing.T) *fakeRegistry {
 			w.Header().Set("Content-Type", "application/vnd.oci.image.manifest.v1+json")
 			w.Header().Set("Docker-Content-Digest", f.manifestDgst.String())
 			w.Write(f.manifest)
+		case "/v2/library/twin/manifests/multi":
+			f.manifestGets.Add(1)
+			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
+			w.Write(f.index)
 		case "/v2/library/thing/blobs/" + f.configDgst.String():
 			f.blobGets.Add(1)
 			w.Write(f.config)
@@ -142,9 +158,12 @@ rules:
 `
 
 type farm struct {
-	srv  *httptest.Server
-	db   *meta.DB
-	fake *fakeRegistry
+	srv        *httptest.Server
+	db         *meta.DB
+	fake       *fakeRegistry
+	services   *core.Services
+	engine     *policy.Engine
+	policyPath string
 }
 
 func newFarm(t *testing.T) *farm {
@@ -181,7 +200,7 @@ func newFarm(t *testing.T) *farm {
 	handler := server.New(services, []core.ProtocolAdapter{New()}, kubeid.Noop{}, "")
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	return &farm{srv: srv, db: db, fake: fake}
+	return &farm{srv: srv, db: db, fake: fake, services: services, engine: engine, policyPath: policyPath}
 }
 
 func get(t *testing.T, url string, header map[string]string) (*http.Response, []byte) {
@@ -376,6 +395,74 @@ func TestSplitPath(t *testing.T) {
 		hostkey, name, kind, ref, ok := splitPath(tc.in)
 		if ok != tc.ok || hostkey != tc.hostkey || name != tc.name || kind != tc.kind || ref != tc.ref {
 			t.Errorf("splitPath(%q) = %q %q %q %q %v", tc.in, hostkey, name, kind, ref, ok)
+		}
+	}
+}
+
+// The CAS is shared by every repository and protocol. A cached digest must
+// be served only through a repository with an allowed manifest that
+// references it.
+func TestCachedContentFollowsRepoPolicy(t *testing.T) {
+	f := newFarm(t)
+	ctx := context.Background()
+	thing := f.srv.URL + "/v2/fake.test/library/thing"
+	accept := map[string]string{"Accept": "application/vnd.oci.image.manifest.v1+json"}
+	if res, body := get(t, thing+"/manifests/1.0", accept); res.StatusCode != http.StatusOK {
+		t.Fatalf("manifest: %d %s", res.StatusCode, body)
+	}
+	if res, _ := get(t, thing+"/blobs/"+f.fake.layerDgst.String(), nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("layer via its own repo: %d", res.StatusCode)
+	}
+	// Something another protocol cached, such as an npm tarball.
+	npmDgst, _, err := f.services.Store.Put(ctx, strings.NewReader("an npm tarball"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blobGets := f.fake.blobGets.Load()
+
+	for _, c := range []struct{ url, why string }{
+		{f.srv.URL + "/v2/fake.test/library/other/blobs/" + f.fake.layerDgst.String(), "cached layer via another repo"},
+		{thing + "/blobs/" + npmDgst.String(), "npm content via /v2"},
+		{f.srv.URL + "/v2/fake.test/library/other/manifests/" + f.fake.manifestDgst.String(), "cached manifest via another repo"},
+	} {
+		if res, body := get(t, c.url, nil); res.StatusCode == http.StatusOK {
+			t.Errorf("%s: served (%s)", c.why, body)
+		}
+	}
+	if f.fake.blobGets.Load() != blobGets {
+		t.Error("refused blob requests reached the upstream")
+	}
+
+	// A platform manifest cached through library/thing, then referenced by
+	// library/twin's index: twin may serve it and, through it, its layers.
+	twin := f.srv.URL + "/v2/fake.test/library/twin"
+	if res, _ := get(t, twin+"/blobs/"+f.fake.layerDgst.String(), nil); res.StatusCode == http.StatusOK {
+		t.Fatal("layer served via twin before any twin manifest was pulled")
+	}
+	if res, body := get(t, twin+"/manifests/multi", nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("twin index: %d %s", res.StatusCode, body)
+	}
+	if res, body := get(t, twin+"/manifests/"+f.fake.manifestDgst.String(), nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("twin platform manifest: %d %s", res.StatusCode, body)
+	}
+	if res, _ := get(t, twin+"/blobs/"+f.fake.layerDgst.String(), nil); res.StatusCode != http.StatusOK {
+		t.Fatalf("layer via twin after its manifests: %d", res.StatusCode)
+	}
+
+	// Once policy denies library/thing:1.0, its cached layers and manifest
+	// are not readable by digest through library/thing either.
+	os.WriteFile(f.policyPath, []byte(testPolicy+`  - id: no-thing-1
+    action: deny
+    reason: "withdrawn"
+    match: { type: oci, name: library/thing, version: "1.0" }
+`), 0o644)
+	if err := f.engine.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	f.services.Gate.Forget() // what SIGHUP does in main
+	for _, u := range []string{thing + "/blobs/" + f.fake.layerDgst.String(), thing + "/manifests/" + f.fake.manifestDgst.String()} {
+		if res, body := get(t, u, nil); res.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "no-thing-1") {
+			t.Errorf("%s after deny: %d %s", u, res.StatusCode, body)
 		}
 	}
 }

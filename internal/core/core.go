@@ -148,6 +148,7 @@ type Services struct {
 	Flight    *singleflight.Group
 	Log       *slog.Logger
 	Config    *config.Config
+	Gate      ContentGate // cached AllowContent answers; zero value ready
 }
 
 // LivePointer returns the pointer for key only when its blob is still present

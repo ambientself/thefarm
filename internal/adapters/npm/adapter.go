@@ -299,8 +299,12 @@ func (a *Adapter) tarball(w http.ResponseWriter, r *http.Request, hostkey, name,
 
 	key := fmt.Sprintf("npm:%s:tarball:%s:%s", hostkey, name, file)
 	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
-		a.serveTarball(w, r, ptr, true)
-		return
+		if serve, done := adapterutil.CachedAllowed(a.s, w, r, "npm", hostkey, name, ptr); serve || done {
+			if serve {
+				a.serveTarball(w, r, ptr, true)
+			}
+			return
+		}
 	}
 
 	streamed := false
@@ -462,6 +466,12 @@ func (a *Adapter) lookupDist(ctx context.Context, hostkey, name, file string) (s
 		raw, _ = io.ReadAll(rc)
 		rc.Close()
 	}
+	return distFor(raw, file)
+}
+
+// distFor finds file's tarball URL, integrity digest, and version in a
+// packument.
+func distFor(raw []byte, file string) (srcURL string, expected digest.Digest, version string, err error) {
 	var doc struct {
 		Versions map[string]struct {
 			Dist struct {
@@ -508,7 +518,11 @@ func digestFromIntegrity(integrity string) digest.Digest {
 		if err != nil {
 			continue
 		}
-		return digest.NewDigestFromBytes(da, raw)
+		// A truncated or empty hash would be an invalid digest, which the
+		// CAS rejects only after the client was already sent a 200.
+		if d := digest.NewDigestFromBytes(da, raw); d.Validate() == nil {
+			return d
+		}
 	}
 	return ""
 }

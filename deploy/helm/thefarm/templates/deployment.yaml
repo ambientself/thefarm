@@ -5,6 +5,9 @@ metadata:
   labels:
     {{- include "thefarm.labels" . | nindent 4 }}
 spec:
+  {{- if and .Values.production (not .Values.auth.existingSecret) }}
+  {{- fail "production: true requires auth.existingSecret (a Secret with a THEFARM_TOKEN key)" }}
+  {{- end }}
   # SQLite metadata on a RWO volume: one replica.
   replicas: 1
   strategy:
@@ -31,6 +34,13 @@ spec:
           env:
             - name: AWS_REGION
               value: {{ .Values.s3.region | quote }}
+            {{- if .Values.auth.existingSecret }}
+            - name: THEFARM_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.auth.existingSecret }}
+                  key: THEFARM_TOKEN
+            {{- end }}
             {{- if .Values.s3.dummyCredentials }}
             - name: AWS_ACCESS_KEY_ID
               value: "thefarm-dev"

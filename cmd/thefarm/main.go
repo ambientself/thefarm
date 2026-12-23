@@ -238,6 +238,10 @@ func run(log *slog.Logger, configPath, listenOverride, policyOverride string) er
 	engine.SetVulnLookup(db) // lets vulns: policy rules consult findings
 
 	resolver := upstream.NewResolver(cfg.Upstreams, log)
+	if cfg.Production {
+		resolver.BlockPrivate()
+		log.Info("production mode: token required on every endpoint but /healthz; upstream dials limited to public addresses")
+	}
 	if cfg.Offline {
 		resolver.SetOffline()
 		log.Info("offline mode: serving from cache only; upstreams will not be dialed")
@@ -267,7 +271,9 @@ func run(log *slog.Logger, configPath, listenOverride, policyOverride string) er
 		for range hup {
 			if err := engine.Reload(); err != nil {
 				log.Error("policy reload failed; keeping previous policy", "err", err)
+				continue
 			}
+			services.Gate.Forget() // cached content allows answer to the old rules
 		}
 	}()
 

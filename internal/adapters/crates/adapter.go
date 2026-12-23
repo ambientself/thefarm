@@ -107,6 +107,10 @@ func (a *Adapter) configJSON(w http.ResponseWriter, r *http.Request, hostkey str
 		// "api" endpoint stays direct: it serves publish/search/yank, which a
 		// read-only cache does not mediate.
 		doc["dl"] = a.s.BaseURL(r) + "/crates/dl/" + hostkey + "/{crate}/{version}"
+		if a.s.Config.Production {
+			// Cargo sends its registry token only to registries that ask.
+			doc["auth-required"] = true
+		}
 		if b, err := json.Marshal(doc); err == nil {
 			rewritten = b
 		}
@@ -221,8 +225,12 @@ func (a *Adapter) download(w http.ResponseWriter, r *http.Request, hostkey, crat
 
 	key := fmt.Sprintf("crates:%s:crate:%s/%s", hostkey, crate, version)
 	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
-		a.serveCrate(w, r, ptr, true)
-		return
+		if serve, done := adapterutil.CachedAllowed(a.s, w, r, "crates", hostkey, crate, ptr); serve || done {
+			if serve {
+				a.serveCrate(w, r, ptr, true)
+			}
+			return
+		}
 	}
 	streamed := false
 	_, err, _ := a.s.Flight.Do(key, func() (any, error) {
@@ -306,13 +314,7 @@ func (a *Adapter) streamCrateCold(w http.ResponseWriter, r *http.Request, hostke
 		return err
 	}
 
-	var expected digest.Digest
-	if cksum != "" {
-		expected = digest.NewDigestFromEncoded(digest.SHA256, cksum)
-		if err := expected.Validate(); err != nil {
-			expected = ""
-		}
-	}
+	expected := digest.NewDigestFromEncoded(digest.SHA256, cksum) // validated by cksumFor
 	w.Header().Set("Content-Type", "application/gzip")
 	if cl := res.Header.Get("Content-Length"); cl != "" {
 		w.Header().Set("Content-Length", cl)
@@ -371,18 +373,31 @@ func (a *Adapter) lookupCksum(ctx context.Context, hostkey, crate, version strin
 	if err != nil {
 		return "", err
 	}
+	if cksum := cksumFor(raw, version); cksum != "" {
+		return cksum, nil
+	}
+	return "", fmt.Errorf("version %s not in index for %s, or has no valid sha256 cksum", version, crate)
+}
+
+// cksumFor returns the sha256 cksum the sparse index file raw lists for
+// version, "" when the version is absent or its cksum is not 64 hex digits:
+// a crate whose checksum cannot be verified is never cached.
+func cksumFor(raw []byte, version string) string {
 	sc := bufio.NewScanner(bytes.NewReader(raw))
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
+	sc.Buffer(make([]byte, 64<<10), 1<<20) // index lines are a few KB; a longer line ends the search
 	for sc.Scan() {
 		var line struct {
 			Vers  string `json:"vers"`
 			Cksum string `json:"cksum"`
 		}
 		if json.Unmarshal(sc.Bytes(), &line) == nil && line.Vers == version {
-			return line.Cksum, nil
+			if digest.NewDigestFromEncoded(digest.SHA256, line.Cksum).Validate() != nil {
+				return ""
+			}
+			return line.Cksum
 		}
 	}
-	return "", fmt.Errorf("version %s not in index for %s", version, crate)
+	return ""
 }
 
 // upstreamDownloadURL builds the real download URL from the upstream's

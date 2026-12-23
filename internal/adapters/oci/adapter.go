@@ -14,6 +14,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -37,6 +38,14 @@ const (
 // Adapter implements core.ProtocolAdapter for OCI.
 type Adapter struct {
 	s *core.Services
+	// linked remembers (version, manifest) pairs whose children this process
+	// already linked, so a warm by-digest manifest relinks at most once.
+	linked sync.Map
+}
+
+type linkedKey struct {
+	versionID int64
+	dgst      digest.Digest
 }
 
 // New returns the OCI adapter.
@@ -143,6 +152,10 @@ type manifestResult struct {
 	mediaType string
 	versionID int64
 	cacheHit  bool
+	// relink links the manifest's children to versionID while serving it: a
+	// platform manifest cached through one repository's index has its
+	// layers linked there, not to the repository now pulling it.
+	relink bool
 }
 
 func (a *Adapter) manifestByTag(w http.ResponseWriter, r *http.Request, hostkey, name, tag string) {
@@ -257,12 +270,28 @@ func (a *Adapter) manifestByDigest(w http.ResponseWriter, r *http.Request, hostk
 		return
 	}
 	if has, _ := a.s.Store.Has(ctx, d); has {
-		mt, _ := a.s.Meta.BlobMediaType(ctx, d.String())
-		verID, _, _ := a.s.Meta.VersionForBlob(ctx, d.String())
-		a.serveManifest(w, r, manifestResult{dgst: d, mediaType: mt, versionID: verID, cacheHit: true})
-		return
+		// The cached copy may belong to another repository. It is served
+		// here only when a version of this repository references it and
+		// policy allows that version; otherwise the upstream must confirm
+		// this repository has it (the cold path below).
+		verID, dec, found, err := a.s.AllowContent(ctx, "oci", hostkey, name, d.String())
+		if err != nil {
+			a.internalError(w, "manifest gate", err)
+			return
+		}
+		if found && !dec.Allow {
+			a.deny(w, dec)
+			return
+		}
+		if found {
+			mt, _ := a.s.Meta.BlobMediaType(ctx, d.String())
+			a.serveManifest(w, r, manifestResult{dgst: d, mediaType: mt, versionID: verID, cacheHit: true, relink: true})
+			return
+		}
 	}
-	v, err, _ := a.s.Flight.Do("manifest:"+d.String(), func() (any, error) {
+	// Keyed by repository too: a fetch for another repository proves
+	// nothing about this one.
+	v, err, _ := a.s.Flight.Do("manifest:"+hostkey+"/"+name+"@"+d.String(), func() (any, error) {
 		return a.fetchManifestByDigest(ctx, hostkey, name, d)
 	})
 	if err != nil {
@@ -304,13 +333,19 @@ func (a *Adapter) fetchManifestByDigest(ctx context.Context, hostkey, name strin
 	if err := a.s.Meta.RecordBlob(ctx, d.String(), int64(len(body)), mediaType); err != nil {
 		return manifestResult{}, err
 	}
-	// Attach to the version that referenced this digest (a platform manifest
-	// under a previously served index); create a bare version row otherwise.
-	verID, ok, err := a.s.Meta.VersionForBlob(ctx, d.String())
+	// Attach to this repository's version that referenced this digest (a
+	// platform manifest under a previously served index); create a bare
+	// version row otherwise. Never another repository's version: links are
+	// what lets this repository serve the manifest's blobs.
+	refs, err := a.s.Meta.ReferencingVersions(ctx, "oci", hostkey, name, d.String(), 1)
 	if err != nil {
 		return manifestResult{}, err
 	}
-	if !ok {
+	ok := len(refs) > 0
+	var verID int64
+	if ok {
+		verID = refs[0].VersionID
+	} else {
 		artID, err := a.s.Meta.UpsertArtifact(ctx, "oci", hostkey, name)
 		if err != nil {
 			return manifestResult{}, err
@@ -346,9 +381,24 @@ func (a *Adapter) serveManifest(w http.ResponseWriter, r *http.Request, m manife
 	w.Header().Set("Content-Type", mt)
 	w.Header().Set("Docker-Content-Digest", m.dgst.String())
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	var body io.Reader = rc
+	key := linkedKey{m.versionID, m.dgst}
+	if m.relink && m.versionID != 0 && size <= maxManifestSize {
+		if _, done := a.linked.Load(key); !done {
+			// Read once, both to link and to serve: no second store read.
+			b, err := io.ReadAll(rc)
+			if err != nil {
+				a.internalError(w, "manifest read", err)
+				return
+			}
+			a.linkChildren(context.WithoutCancel(ctx), m.versionID, b)
+			a.linked.Store(key, struct{}{})
+			body = bytes.NewReader(b)
+		}
+	}
 	if r.Method == http.MethodHead {
 		w.WriteHeader(http.StatusOK)
-	} else if _, err := io.Copy(w, rc); err != nil {
+	} else if _, err := io.Copy(w, body); err != nil {
 		a.s.Log.Debug("manifest write aborted", "digest", m.dgst, "err", err)
 	}
 	a.s.Inventory.RecordPull(core.PullEvent{
@@ -398,37 +448,35 @@ type childRef struct {
 
 func (a *Adapter) blob(w http.ResponseWriter, r *http.Request, hostkey, name, ref string) {
 	ctx := r.Context()
-	ci := core.ClientFromContext(ctx)
 	d, err := digest.Parse(ref)
 	if err != nil {
 		a.writeError(w, http.StatusBadRequest, "DIGEST_INVALID", err.Error())
 		return
 	}
 
-	if has, _ := a.s.Store.Has(ctx, d); has {
-		a.serveBlobFromCAS(w, r, d, true)
-		return
-	}
-
-	// Cold path. Blob-by-digest requests are gated by prior reference from an
-	// allowed manifest; unknown digests fall back to a name-level policy check
-	// (which keeps permissive setups working).
-	allowed, err := a.s.Meta.BlobAllowed(ctx, d.String())
+	// Blobs are served, cached or not, only when a manifest of this
+	// repository references them and policy allows that manifest's version.
+	// Clients always fetch the manifest first, which links its blobs. The
+	// CAS is shared by every repository and protocol, so without this any
+	// cached digest (a denied image's layer, an npm tarball) would be
+	// readable through any allowed repository name.
+	_, dec, found, err := a.s.AllowContent(ctx, "oci", hostkey, name, d.String())
 	if err != nil {
 		a.internalError(w, "blob gate", err)
 		return
 	}
-	if !allowed {
-		preq := core.PolicyRequest{
-			ArtifactType: "oci", Upstream: hostkey, Name: name, Digest: d.String(), Client: ci,
-		}
-		dec := a.s.Policy.Evaluate(ctx, preq)
-		a.s.Inventory.RecordDecision(core.DecisionEvent{Request: preq, Result: dec})
-		if !dec.Allow {
-			a.writeError(w, http.StatusForbidden, "DENIED",
-				fmt.Sprintf("denied by policy rule %q: %s", dec.RuleID, dec.Reason))
-			return
-		}
+	if !found {
+		a.writeError(w, http.StatusNotFound, "BLOB_UNKNOWN",
+			fmt.Sprintf("blob %s is not referenced by any manifest of %s/%s pulled through the farm; pull the manifest first", d, hostkey, name))
+		return
+	}
+	if !dec.Allow {
+		a.deny(w, dec)
+		return
+	}
+	if has, _ := a.s.Store.Has(ctx, d); has {
+		a.serveBlobFromCAS(w, r, d, true)
+		return
 	}
 
 	if r.Method == http.MethodHead {
@@ -605,6 +653,11 @@ func (a *Adapter) upstreamError(w http.ResponseWriter, hostkey, name, what strin
 func (a *Adapter) internalError(w http.ResponseWriter, what string, err error) {
 	a.s.Log.Error("internal error", "what", what, "err", err)
 	a.writeError(w, http.StatusInternalServerError, "UNKNOWN", "internal error")
+}
+
+func (a *Adapter) deny(w http.ResponseWriter, dec core.Decision) {
+	a.writeError(w, http.StatusForbidden, "DENIED",
+		fmt.Sprintf("denied by policy rule %q: %s", dec.RuleID, dec.Reason))
 }
 
 // writeError emits the OCI error body shape.

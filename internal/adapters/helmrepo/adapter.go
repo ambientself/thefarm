@@ -254,8 +254,12 @@ func (a *Adapter) chart(w http.ResponseWriter, r *http.Request, hostkey, sub str
 
 	key := fmt.Sprintf("helm:%s:chart:%s", hostkey, sub)
 	if ptr, _ := a.s.LivePointer(ctx, key); ptr != nil {
-		a.serveChart(w, r, ptr, true)
-		return
+		if serve, done := adapterutil.CachedAllowed(a.s, w, r, "helm", hostkey, chartName, ptr); serve || done {
+			if serve {
+				a.serveChart(w, r, ptr, true)
+			}
+			return
+		}
 	}
 	_, err, _ := a.s.Flight.Do(key, func() (any, error) {
 		return nil, a.fetchChart(ctx, hostkey, sub, chartName, version, key)

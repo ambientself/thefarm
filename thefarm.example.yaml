@@ -24,13 +24,21 @@ s3:
   use_path_style: true   # required by local emulators
   create_bucket: true    # create the bucket at startup (dev convenience)
 
-# Management-surface auth: when a token is set, /api/v1 and /mcp require
-# "Authorization: Bearer <token>" (the UI asks for it once and remembers it).
-# The proxy endpoints, /metrics, and /healthz stay open — package clients
-# authenticate to upstreams, not to the farm. ${ENV} is expanded, so the
-# secret can stay out of the file.
+# Auth: when a token is set, /api/v1 and /mcp require it (the UI asks for it
+# once and remembers it). ${ENV} is expanded, so the secret can stay out of
+# the file. /metrics and the UI answer only clients in admin_networks
+# (default: loopback and private ranges). /healthz is always open.
 # auth:
 #   token: ${THEFARM_TOKEN}
+#   admin_networks: [10.0.0.0/8]
+
+# Production: the token is also required on every proxy endpoint and on
+# /metrics, and upstream fetches refuse non-public addresses (cloud metadata,
+# the kube API) unless the host has an upstreams: entry. Clients send the
+# token as: docker/helm/pip/go, any username with the token as password;
+# npm, _authToken; cargo, its registry token (the farm's config.json sets
+# auth-required). Startup fails without auth.token.
+# production: true
 
 # Air-gapped operation: serve only what was imported from a bundle
 # (`thefarm import`). Cached content never expires, misses fail fast instead

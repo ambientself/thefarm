@@ -260,6 +260,9 @@ func ndbHeaderBlobs(b []byte) [][]byte {
 		return nil
 	}
 	var blobs [][]byte
+	// Slots may all point at one large block; the budget keeps the header
+	// parsing that follows proportional to the file, as a real DB is.
+	budget := 2 * int64(len(b))
 	for i := int64(0); i < npages*256-2; i++ {
 		off := 32 + i*16
 		if off+16 > int64(len(b)) {
@@ -280,9 +283,10 @@ func ndbHeaderBlobs(b []byte) [][]byte {
 			continue
 		}
 		bl := int64(le.Uint32(b[blk+12:]))
-		if bl <= 0 || blk+16+bl > int64(len(b)) {
+		if bl <= 0 || blk+16+bl > int64(len(b)) || bl > budget {
 			continue
 		}
+		budget -= bl
 		blobs = append(blobs, b[blk+16:blk+16+bl])
 	}
 	return blobs
@@ -320,6 +324,10 @@ type sqliteFile struct {
 	b      []byte
 	ps     int64 // page size
 	usable int64 // page size minus reserved bytes
+	// budget bounds the payload bytes all cells may assemble: cells can
+	// share one overflow chain, so without it a crafted file costs
+	// cells x chain length copies.
+	budget int64
 }
 
 func openSqlite(b []byte) *sqliteFile {
@@ -337,11 +345,13 @@ func openSqlite(b []byte) *sqliteFile {
 	if usable < 480 {
 		return nil
 	}
-	return &sqliteFile{b: b, ps: ps, usable: usable}
+	return &sqliteFile{b: b, ps: ps, usable: usable, budget: 2 * int64(len(b))}
 }
 
 func (f *sqliteFile) page(n int64) []byte { // pages are numbered from 1
-	if n < 1 || n*f.ps > int64(len(f.b)) {
+	// n comes from the file (an 8-byte rootpage or child pointer): compare
+	// by division, since n*f.ps can overflow to a negative offset.
+	if n < 1 || n > int64(len(f.b))/f.ps {
 		return nil
 	}
 	return f.b[(n-1)*f.ps : n*f.ps]
@@ -429,9 +439,10 @@ func (f *sqliteFile) walkTable(n int64, depth int, budget *int64, fn func(payloa
 // chain when the payload spills past the page-local threshold.
 func (f *sqliteFile) leafCell(p []byte, off int64) ([]byte, bool) {
 	plen, n1, ok := sqliteVarint(p, off)
-	if !ok || plen < 0 {
+	if !ok || plen < 0 || plen > int64(len(f.b)) || plen > f.budget {
 		return nil, false
 	}
+	f.budget -= plen
 	_, n2, ok := sqliteVarint(p, off+n1) // rowid, unused
 	if !ok {
 		return nil, false

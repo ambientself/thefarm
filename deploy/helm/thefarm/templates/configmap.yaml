@@ -13,6 +13,19 @@ data:
     db_path: /data/thefarm.db
     policy_path: /etc/thefarm/policy.yaml
     tag_ttl: {{ .Values.tagTtl }}
+    {{- if .Values.production }}
+    production: true
+    {{- end }}
+    {{- if or .Values.auth.existingSecret .Values.auth.adminNetworks }}
+    auth:
+      {{- if .Values.auth.existingSecret }}
+      token: ${THEFARM_TOKEN}
+      {{- end }}
+      {{- with .Values.auth.adminNetworks }}
+      admin_networks:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- end }}
     s3:
       bucket: {{ .Values.s3.bucket | quote }}
       region: {{ .Values.s3.region | quote }}

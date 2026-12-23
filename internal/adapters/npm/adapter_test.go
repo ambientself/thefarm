@@ -523,3 +523,23 @@ func TestColdCacheSurvivesClientClose(t *testing.T) {
 		t.Fatal("tarball cached without a version")
 	}
 }
+
+// A cache pointer is not proof on its own: the bytes it names must be linked
+// to an allowed version of the package requested. A pointer to anything else
+// (a stale row, a tampered bundle) is refetched and verified instead.
+func TestUnlinkedPointerRefetches(t *testing.T) {
+	f := newFarm(t)
+	ctx := context.Background()
+	planted, _, err := f.store.Put(ctx, strings.NewReader("not left-pad"), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.db.PutPointer(ctx, meta.Pointer{
+		CacheKey:   "npm:fake.npm:tarball:left-pad:left-pad-1.3.0.tgz",
+		BlobDigest: planted.String(), FetchedAt: time.Now().Unix(), TTLSeconds: 1 << 30,
+	})
+	res, body := get(t, f.srv.URL+"/npm/fake.npm/left-pad/-/left-pad-1.3.0.tgz", nil)
+	if res.StatusCode != http.StatusOK || !bytes.Equal(body, f.fake.tarball) {
+		t.Fatalf("served %d %q, want the verified upstream tarball", res.StatusCode, body)
+	}
+}
